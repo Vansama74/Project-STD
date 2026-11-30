@@ -136,6 +136,7 @@
 
 #define MQTT_REQ_MAX_IN_FLIGHT 16
 #define LWIP_SO_RCVTIMEO      1 /* UDP recv_timeout，用于探测通道可用性 */
+#define LWIP_SO_SNDTIMEO      1 /* TCP 发送超时：零窗口/停读对端 5s 断链（防 pbuf 池饿死） */
 
 /* 网络通道资源池（容量核算，随新增 UDP 端口协议重核）：
  * dev 共存构建常驻 netconn = UDP 10011 + UDP 20103(CQ) + UDP 9528(GZ_OL 业务口)

@@ -7,6 +7,7 @@
 #include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 #include "lwip/tcpip.h"
 #include "lwip/netif.h"
+#include "lwip/pbuf.h"
 #include "cmsis_os.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -157,6 +158,8 @@ static uint32_t s_last_rebuild_tick;       /**< 最近一次完整重建的 tick
 #define ETH_WEDGE_RX_CLOSING (1U << 7)  /**< RPS=4 关闭描述符卡死（无帧完成>2s） */
 #define ETH_WEDGE_REBOOT     (1U << 8)  /**< 本次记录来自重症受控重启（RTC 标记回读） */
 #define ETH_WEDGE_RX_STOPPED (1U << 9)  /**< RX 进程停止（RPS=0）且 ≥2 次轮询无新帧：僵尸态 */
+#define ETH_WEDGE_POOL_STARVE (1U << 10) /**< lwIP PBUF_POOL 持续枯竭 ≥5s：发送路径饿死（DMA 判据全盲的死法） */
+#define ETH_WEDGE_NO_RX_TIMEOUT (1U << 11) /**< 首次链接后持续 60s 零帧完成：网络停摆总兜底（半死不活盲区） */
 
 typedef struct {
     uint32_t tick;          /**< RTOS tick（ms，/1000 = RunningTime 秒） */
@@ -789,6 +792,32 @@ static void eth_watchdog_task(void *argument)
                 || (((dmasr & ETH_DMASR_TBUS) != 0U)
                     && (eth_tx_has_inflight() != 0U));
 
+        /* lwIP PBUF_POOL 饥饿判据（静默失联盲区补齐）：TCP 零窗口积压等场景把
+         * 池吃空后，一切发送（含 ARP 应答）拿不到缓冲——而 DMA 寄存器一切
+         * 正常，上面所有传统判据全盲。探针 = 零长度分配（仅占 1 个池缓冲、
+         * 用完即还），返回 NULL ⇔ 池空；与 tcpip 线程并发安全（memp 层自带
+         * 临界区）。池空持续 ≥5s 判网络楔死，走重建→受控重启链。 */
+        static uint32_t s_pbuf_starve_ms;
+        struct pbuf *probe = pbuf_alloc(PBUF_RAW, 0, PBUF_POOL);
+        if (probe != NULL) {
+            pbuf_free(probe);
+            s_pbuf_starve_ms = 0U;
+        } else {
+            s_pbuf_starve_ms += 500U;
+        }
+        uint32_t pool_starve = (s_pbuf_starve_ms >= 5000U);
+
+        /* 零帧长超时判据（「半死不活」盲区总兜底）：首次链接建立（收到过任一
+         * 帧）后武装——健康运行的费显设备必有平台周期流量（0CH/搜索/心跳），
+         * 持续 60s 零帧完成 = 网络停摆（含 RPS=3 挂起 + 无未读帧 + 池锁存正常
+         * 等所有传统判据看不见的死法）。启动阶段（尚无流量）不武装，避免
+         * 上电误判。触发走标准楔死链（记录 + 2s 重建 + 4s 受控重启）。 */
+        static uint8_t s_no_rx_armed;
+        if (g_eth_last_rx_tick != 0U) {
+            s_no_rx_armed = 1U;
+        }
+        uint32_t no_rx_timeout = (s_no_rx_armed != 0U) && (no_rx > 60000U);
+
         /* ---- 临时诊断：每 60s 一行状态 + tcpip 线程心跳探针 ----
          * th 不涨 = tcpip 线程死；eh 不涨 = EthIf 线程死；nf 无 UP 位 =
          * netif 没起来（候选③）；rxa 持续增长且 dsr 标志干净 = 候选①盲区。 */
@@ -819,7 +848,7 @@ static void eth_watchdog_task(void *argument)
                     (unsigned)(nif != NULL ? nif->flags : 0U));
         }
 
-        if (g_eth_dma_fault == 0U && !rx_wedge && !tx_wedge) {
+        if (g_eth_dma_fault == 0U && !rx_wedge && !tx_wedge && !pool_starve && !no_rx_timeout) {
             /* 健康满 10 分钟：清零连续重启计数（下次重症重新给 3 次机会） */
             static uint8_t s_cnt_cleared;
             if (s_cnt_cleared == 0U && osKernelGetTickCount() > 600000U) {
@@ -848,6 +877,12 @@ static void eth_watchdog_task(void *argument)
         }
         if (rx_stopped != 0U) {
             reason |= ETH_WEDGE_RX_STOPPED;
+        }
+        if (pool_starve) {
+            reason |= ETH_WEDGE_POOL_STARVE;
+        }
+        if (no_rx_timeout) {
+            reason |= ETH_WEDGE_NO_RX_TIMEOUT;
         }
         if ((rps == 3U) && (eth_rx_has_unread() != 0U)) {
             reason |= ETH_WEDGE_RX_UNREAD;

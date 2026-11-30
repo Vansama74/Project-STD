@@ -44,7 +44,17 @@ __STATIC_INLINE void tcp_server_keepaliveinit(struct netconn *conn)
 static int32_t tcp_send(channel_t *ch, const uint8_t *data, uint16_t len)
 {
     tcp_server_channel_t *tcp = container_of(ch, tcp_server_channel_t, me);
-    err_t err                 = netconn_write((struct netconn *)tcp->conn, data, len, NETCONN_COPY);
+    struct netconn *conn      = (struct netconn *)tcp->conn;
+    /* 零窗口看护：对端停读时未发送数据在 PCB 积压队列里堆积（snd_queuelen 逼近
+     * 上限 TCP_SND_QUEUELEN），最终把 pbuf 池吃空、饿死全网络发送路径（现场
+     * 静默失联根因）。积压已满 = 对端长期不开窗口 → 主动断链释放积压，服务
+     * 循环收到 CLSD 即回 accept，对端重连后恢复。 */
+    if (conn->pcb.tcp != NULL &&
+        conn->pcb.tcp->snd_queuelen >= TCP_SND_QUEUELEN) {
+        netconn_close(conn);
+        return -1;
+    }
+    err_t err = netconn_write(conn, data, len, NETCONN_COPY);
     return (err == ERR_OK) ? (int32_t)len : -1;
 }
 
