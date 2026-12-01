@@ -8,6 +8,7 @@
 #include "lwip/tcpip.h"
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
+#include "lwip/etharp.h"
 #include "cmsis_os.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -84,6 +85,21 @@ static osMutexId_t s_eth_ctrl_mtx;
             (void)osMutexRelease(s_eth_ctrl_mtx);                         \
     } while (0)
 
+/* MDIO 总线互斥：链路线程每 100ms 轮询 PHY，热愈例程（eth_mac_hot_reset）
+ * 恢复速率时也读 PHY——两处并发访问 MACMIIAR 会互相踩踏（MDIO 忙位/地址
+ * 寄存器无硬件锁）。用优先级继承互斥量而不是临界区，避免屏蔽中断。 */
+static osMutexId_t s_mdio_mtx;
+#define MDIO_LOCK()                                                       \
+    do {                                                                  \
+        if (s_mdio_mtx != nullptr)                                        \
+            (void)osMutexAcquire(s_mdio_mtx, osWaitForever);              \
+    } while (0)
+#define MDIO_UNLOCK()                                                     \
+    do {                                                                  \
+        if (s_mdio_mtx != nullptr)                                        \
+            (void)osMutexRelease(s_mdio_mtx);                             \
+    } while (0)
+
 /* ---- 变量定义 ---- */
 static uint8_t RxAllocStatus;                           /**< Rx 缓冲区分配状态 */
 
@@ -101,6 +117,7 @@ static uint8_t RxAllocStatus;                           /**< Rx 缓冲区分配�
 #define ETH_DMA_FAULT_MASK  (ETH_DMASR_FBES | ETH_DMASR_RPSS | ETH_DMASR_RBUS)
 
 static volatile uint8_t g_eth_dma_fault;                /**< 1 = 需在任务上下文重启 ETH DMA */
+static volatile uint8_t s_eth_hot_reset_req;            /**< 1 = 需在 EthIf 线程执行网络热愈（ETH 外设复位） */
 static uint32_t s_eth_dmabmr;                           /**< 稳态 DMABMR 配置（软件复位后恢复） */
 static uint32_t s_eth_maccr;                            /**< 稳态 MACCR 配置（软件复位后恢复） */
 volatile uint32_t g_eth_tx_busy_retries;   /**< TX 描述符忙重试次数（调试器可读） */
@@ -160,6 +177,7 @@ static uint32_t s_last_rebuild_tick;       /**< 最近一次完整重建的 tick
 #define ETH_WEDGE_RX_STOPPED (1U << 9)  /**< RX 进程停止（RPS=0）且 ≥2 次轮询无新帧：僵尸态 */
 #define ETH_WEDGE_POOL_STARVE (1U << 10) /**< lwIP PBUF_POOL 持续枯竭 ≥5s：发送路径饿死（DMA 判据全盲的死法） */
 #define ETH_WEDGE_NO_RX_TIMEOUT (1U << 11) /**< 首次链接后持续 60s 零帧完成：网络停摆总兜底（半死不活盲区） */
+#define ETH_WEDGE_LIVENESS (1U << 13) /**< ARP 活性探测失败：对端在发帧但不应答我们的 ARP（TX 静默死，RX 活跃时唯一可用的判据） */
 
 typedef struct {
     uint32_t tick;          /**< RTOS tick（ms，/1000 = RunningTime 秒） */
@@ -222,6 +240,99 @@ static void eth_wedge_consume_reboot_mark(void)
     /* 消费后清除，避免下次正常重启误记 */
     pl_rtc_bkup_write(h, ETH_WEDGE_RTC_MARK_REG, 0U);
     pl_rtc_bkup_write(h, ETH_WEDGE_RTC_DMASR_REG, 0U);
+}
+
+/** @brief 受控重启（含 DR6 连续重启上限/降级）：写标记后整机复位
+ *
+ *  调用者须已把原因写入事件环；本函数只负责计数/标记/复位。
+ *  cnt >= ETH_WEDGE_MAX_REBOOTS 时转降级（不再重启），保留现场可诊断。 */
+static void eth_wedge_try_reboot(uint16_t reason, uint32_t dmasr)
+{
+    if (s_eth_degraded != 0U) {
+        return;
+    }
+    pl_rtc_handle_t h = pl_rtc_get_handle();
+    uint32_t cnt = pl_rtc_bkup_read(h, ETH_WEDGE_RTC_CNT_REG);
+    if (cnt >= ETH_WEDGE_MAX_REBOOTS) {
+        s_eth_degraded = 1U;
+        SEGGER_RTT_printf(0, "D t=%u cnt=%u r=%04X\n",
+                (unsigned)osKernelGetTickCount(), (unsigned)cnt, (unsigned)reason);
+        return;
+    }
+    pl_rtc_bkup_write(h, ETH_WEDGE_RTC_CNT_REG, cnt + 1U);
+    eth_wedge_mark_reboot(reason, dmasr);
+    pl_system_reset();
+    /* 不复返 */
+}
+
+/* ---- 端到端 ARP 活性探测（不依赖 RX 静默）----
+ * 风暴后存在"MAC 认为发完、RX 一直在收、帧却上不了线"的静默死法：DMA/
+ * 描述符/链路全部健康，本地判据全盲（2026-11-30 台架两次实证）。这里用
+ * 对端 ARP 应答做活性证据：向最近通信过的对端发 ARP 请求，连续多次无
+ * 应答且对端近期仍在给我们发帧（说明对端活着、是我们发不出去）→ 第一级
+ * 网络热愈（ETH 外设复位），仍失败 → 第二级受控重启。
+ * 对端离线（近期无 RX）时不探测/不重启，避免误判。 */
+#define ETH_LIVENESS_PROBE_MS (2000U)  /**< 探测节拍（热愈后加速到 1s 复检） */
+#define ETH_LIVENESS_MISS_MAX (3U)     /**< 连续无应答次数（3×2s=6s）后触发恢复 */
+#define ETH_LIVENESS_PEER_MS  (30000U) /**< 对端最近发帧窗口：超过则视为离线，不探测 */
+
+static volatile uint32_t s_peer_ip;       /**< 最近发帧的对端 IPv4（按帧内字节序存） */
+static volatile uint32_t s_peer_tick;     /**< 该对端最近一次发帧的 tick */
+static volatile uint32_t s_arp_reply_seq; /**< 对端 ARP 应答计数（活性证据） */
+
+/** @brief RX 帧解析：学习对端 IP、统计对端 ARP 应答（EthIf 线程调用，只读首片） */
+static void eth_liveness_rx_probe(const struct pbuf *p)
+{
+    const uint8_t *f;
+    uint16_t et;
+    uint32_t src = 0U;
+
+    if (p == NULL || p->payload == NULL || p->len < 42U) {
+        return;
+    }
+    f  = (const uint8_t *)p->payload;
+    et = ((uint16_t)f[12] << 8) | f[13];
+    if (et == 0x0800U) { /* IPv4：源地址 @26 */
+        src = ((uint32_t)f[26]) | ((uint32_t)f[27] << 8)
+            | ((uint32_t)f[28] << 16) | ((uint32_t)f[29] << 24);
+    } else if (et == 0x0806U) { /* ARP：操作码 @20，发送方 IP @28 */
+        uint16_t op = ((uint16_t)f[20] << 8) | f[21];
+        if (op == 1U || op == 2U) {
+            src = ((uint32_t)f[28]) | ((uint32_t)f[29] << 8)
+                | ((uint32_t)f[30] << 16) | ((uint32_t)f[31] << 24);
+            if (op == 2U && src == s_peer_ip) {
+                s_arp_reply_seq++;
+            }
+        }
+    }
+    if (src != 0U && src != 0xFFFFFFFFU) {
+        /* 只接受本子网的源 IP：其它网段/杂帧不能劫持活性对端，否则会
+         * 对不可达地址探测 → 误判 TX 死 → 误重启（2026-11-30 台架实证：
+         * 172.32.105.127 杂帧导致 3 次误重启并降级）。 */
+        struct netif *nif = netif_default;
+        if (nif != NULL) {
+            ip4_addr_t sip;
+            memcpy(&sip, &src, sizeof(sip));
+            if (!ip4_addr_netcmp(&sip, &nif->ip_addr, &nif->netmask)) {
+                return;
+            }
+        }
+        s_peer_ip   = src;
+        s_peer_tick = osKernelGetTickCount();
+    }
+}
+
+/** @brief 在 tcpip 线程上下文向对端发 ARP 请求（lwIP 非线程安全） */
+static void eth_liveness_arp_cb(void *ctx)
+{
+    (void)ctx;
+    struct netif *nif = netif_default;
+    ip4_addr_t ip;
+    if (nif == NULL) {
+        return;
+    }
+    memcpy(&ip, (const void *)&s_peer_ip, sizeof(ip));
+    (void)etharp_request(nif, &ip);
 }
 
 /** @brief 是否存在"未读帧"描述符：OWN=0、未挂缓冲、DESC0 含帧标志/长度 */
@@ -414,6 +525,15 @@ static void low_level_init(struct netif *netif)
         s_eth_ctrl_mtx = osMutexNew(&eth_ctrl_mtx_attr);
     }
 
+    /* MDIO 互斥量：链路线程与恢复路径（PHY 软复位）并发访问 MDIO 时串行化 */
+    if (s_mdio_mtx == nullptr) {
+        const osMutexAttr_t mdio_mtx_attr = {
+            .name      = "mdio_mtx",
+            .attr_bits = osMutexPrioInherit,
+        };
+        s_mdio_mtx = osMutexNew(&mdio_mtx_attr);
+    }
+
 #if LWIP_ARP || LWIP_ETHERNET
 
     /* 设置 MAC 地址长度 */
@@ -513,9 +633,12 @@ static void low_level_init(struct netif *netif)
             /* 保存稳态寄存器配置：eth_dma_recover 软件复位后据此恢复 */
             s_eth_dmabmr = heth.Instance->DMABMR;
             s_eth_maccr  = heth.Instance->MACCR;
+            ETH_CTRL_UNLOCK();
+            /* netif 状态切换在 ETH_CTRL 锁外：set_link_up 同步触发链路回调
+             * → 应用层 netconn_connect 等 tcpip，而 tcpip 发送路径等
+             * ETH_CTRL——锁内做会死锁（同链路线程的修复口径）。 */
             netif_set_up(netif);
             netif_set_link_up(netif);
-            ETH_CTRL_UNLOCK();
         }
     }
 #endif /* LWIP_ARP || LWIP_ETHERNET */
@@ -566,21 +689,32 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
     pbuf_ref(p);
 
     /* 任务上下文先回收已完成包（正常路径不再只依赖忙分支回收） */
+    ETH_CTRL_LOCK();
     (void)HAL_ETH_ReleaseTxPacket(&heth);
+    ETH_CTRL_UNLOCK();
 
     uint8_t tries = 0U;
     for (;;) {
-        if (HAL_ETH_Transmit_IT(&heth, &TxConfig) == HAL_OK) {
+        /* 与 eth_dma_recover / eth_mac_hot_reset 串行：本仓库 HAL 无
+         * __HAL_LOCK，热复位/重建期间并发写 DMA/MAC 会撕裂状态机。
+         * 锁只包 HAL 调用；信号量等待在锁外，避免阻塞恢复路径。 */
+        ETH_CTRL_LOCK();
+        HAL_StatusTypeDef txst = HAL_ETH_Transmit_IT(&heth, &TxConfig);
+        uint32_t txerr         = HAL_ETH_GetError(&heth);
+        ETH_CTRL_UNLOCK();
+        if (txst == HAL_OK) {
             errval = ERR_OK;
             break;
         }
-        if ((HAL_ETH_GetError(&heth) & HAL_ETH_ERROR_BUSY) == 0U) {
+        if ((txerr & HAL_ETH_ERROR_BUSY) == 0U) {
             pbuf_free(p);
             return ERR_IF;
         }
         /* DMA 忙：等待完成信号并回收，最多重试 3 次（约 6s），绝不无限阻塞 */
         (void)osSemaphoreAcquire(TxPktSemaphore, ETHIF_TX_TIMEOUT);
+        ETH_CTRL_LOCK();
         (void)HAL_ETH_ReleaseTxPacket(&heth);
+        ETH_CTRL_UNLOCK();
         g_eth_tx_busy_retries++;
         if (++tries >= 3U) {
             pbuf_free(p);
@@ -733,6 +867,132 @@ static void eth_dma_recover(void)
 }
 
 /**
+ * @brief 网络热愈：ETH 外设复位 + 完整 HAL 重新初始化（不重启 MCU/应用）
+ *
+ * 台架实证：风暴后的 MAC 发送锁存能扛过 DMA Stop/Start、DMABMR.SR、
+ * 描述符重建和 PHY 软复位，只有整机复位能恢复。本函数用 RCC 外设复位
+ * （ETHMACRST）清 MAC 内部状态，再完整重跑 HAL_ETH_Init（MspInit +
+ * MAC/DMA 配置 + 描述符 + MAC 地址），最后按当前 PHY 链路恢复速率/双工
+ * 并启动。PHY 不动；TCP 会话靠重传存活或快速重连。
+ *
+ * 调用上下文：EthIf 线程（由看门狗置 s_eth_hot_reset_req 委托，绝不在
+ * EthWdg 内执行——曾实测阻塞看门狗心跳触发 IWDG）。全程持 ETH_CTRL 锁，
+ * low_level_output 持同一把锁，发送路径与本次复位串行。RX 环只回收 DMA
+ * 仍持有（OWN=1）的池缓冲；OWN=0 的缓冲可能已被 lwIP 引用，不能在此
+ * 释放（避免双重释放）。在途 TX pbuf 泄漏有界（每次最多 1 包），可接受。
+ *
+ * @return 0 = 成功；-1 = HAL_ETH_Init 失败；-2 = 启动后未进入 STARTED
+ */
+static int32_t eth_mac_hot_reset(void)
+{
+    uint32_t i;
+    int32_t rc = 0;
+
+    ETH_CTRL_LOCK();
+
+    /* 1) 停止 MAC/DMA */
+    if (heth.gState == HAL_ETH_STATE_ERROR) {
+        heth.gState = HAL_ETH_STATE_STARTED;
+    }
+    if (heth.gState == HAL_ETH_STATE_STARTED) {
+        (void)HAL_ETH_Stop_IT(&heth);
+    }
+
+    /* 2) 回收 DMA 仍持有的 RX 池缓冲（OWN=1 的 DESC2）；OWN=0 的缓冲
+     *    可能已挂到 lwIP pbuf，不能在此释放。 */
+    for (i = 0U; i < ETH_RX_DESC_CNT; i++) {
+        if (READ_BIT(DMARxDscrTab[i].DESC0, ETH_DMARXDESC_OWN) != 0U) {
+            uint32_t buff = DMARxDscrTab[i].DESC2;
+            if (buff != 0U) {
+                DMARxDscrTab[i].DESC2 = 0U;
+                RX_POOL_LOCK();
+                LWIP_MEMPOOL_FREE(RX_POOL,
+                        (struct pbuf_custom *)(buff - offsetof(RxBuff_t, buff)));
+                RX_POOL_UNLOCK();
+            }
+        }
+        DMARxDscrTab[i].BackupAddr0 = 0U;
+    }
+    /* 半帧链：pbuf_free 走 pbuf_free_custom 回池 */
+    if (heth.RxDescList.pRxStart != NULL) {
+        pbuf_free(heth.RxDescList.pRxStart);
+    }
+    heth.RxDescList.pRxStart = NULL;
+    heth.RxDescList.pRxEnd   = NULL;
+    if (RxAllocStatus != RX_ALLOC_OK) {
+        RxAllocStatus = RX_ALLOC_OK;
+    }
+
+    /* 3) TX 环：只清状态，不 free 历史 PacketAddress（可能悬垂） */
+    for (i = 0U; i < ETH_TX_DESC_CNT; i++) {
+        heth.TxDescList.PacketAddress[i] = NULL;
+    }
+    heth.TxDescList.CurTxDesc            = 0U;
+    heth.TxDescList.BuffersInUse         = 0U;
+    heth.TxDescList.releaseIndex         = 0U;
+    heth.TxDescList.CurrentPacketAddress = NULL;
+
+    /* 4) ETH 外设复位脉冲（清 MAC 内部状态机） */
+    SET_BIT(RCC->AHB1RSTR, RCC_AHB1RSTR_ETHMACRST);
+    for (volatile uint32_t d = 0U; d < 100U; d++) {
+        __NOP();
+    }
+    CLEAR_BIT(RCC->AHB1RSTR, RCC_AHB1RSTR_ETHMACRST);
+
+    /* 5) 完整重初始化：gState=RESET 触发 MspInit（时钟/GPIO/NVIC） */
+    heth.gState = HAL_ETH_STATE_RESET;
+    if (HAL_ETH_Init(&heth) != HAL_OK) {
+        rc = -1;
+    } else {
+        HAL_ETH_SetMDIOClockRange(&heth);
+
+        /* 6) 按当前 PHY 链路恢复 MAC 速率/双工（链路未知则按 100M FD，
+         *    由链路线程随后纠正） */
+        if (g_phy_get_link != NULL) {
+            uint32_t duplex = ETH_FULLDUPLEX_MODE;
+            uint32_t speed  = ETH_SPEED_100M;
+            switch (g_phy_get_link()) {
+                case PL_ETH_LINK_100M_HD:
+                    duplex = ETH_HALFDUPLEX_MODE;
+                    break;
+                case PL_ETH_LINK_10M_FD:
+                    speed = ETH_SPEED_10M;
+                    break;
+                case PL_ETH_LINK_10M_HD:
+                    speed  = ETH_SPEED_10M;
+                    duplex = ETH_HALFDUPLEX_MODE;
+                    break;
+                default:
+                    break;
+            }
+            ETH_MACConfigTypeDef mc = {0};
+            HAL_ETH_GetMACConfig(&heth, &mc);
+            mc.DuplexMode = duplex;
+            mc.Speed      = speed;
+            HAL_ETH_SetMACConfig(&heth, &mc);
+        }
+
+        /* 7) 启动：Start_IT 经 RxAllocateCallback 重新武装 RX 描述符 */
+        (void)HAL_ETH_Start_IT(&heth);
+        if (heth.gState != HAL_ETH_STATE_STARTED) {
+            rc = -2;
+        } else {
+            heth.Instance->DMASR = (ETH_DMASR_RPSS | ETH_DMASR_RBUS | ETH_DMASR_TBUS
+                    | ETH_DMASR_TPSS | ETH_DMASR_ETS | ETH_DMASR_FBES
+                    | ETH_DMASR_AIS | ETH_DMASR_TUS);
+            WRITE_REG(heth.Instance->DMARPDR, 0U);
+            WRITE_REG(heth.Instance->DMATPDR, 0U);
+            /* 更新稳态快照，供后续 eth_dma_recover 恢复 */
+            s_eth_dmabmr = heth.Instance->DMABMR;
+            s_eth_maccr  = heth.Instance->MACCR;
+        }
+    }
+
+    ETH_CTRL_UNLOCK();
+    return rc;
+}
+
+/**
  * @brief ETH 看门狗任务（独立线程，500ms 轮询）
  *
  * 真实故障判据（空闲态不计数、不动作、不进事件环）：
@@ -766,6 +1026,72 @@ static void eth_watchdog_task(void *argument)
         struct netif *nif_lk = netif_default;
         if ((nif_lk == NULL) || !netif_is_link_up(nif_lk)) {
             continue;
+        }
+
+        uint32_t now_ticks = osKernelGetTickCount();
+
+        /* ---- 端到端 ARP 活性探测（不依赖 RX 静默）----
+         * 对端近期仍在发帧（peer_tick 新鲜）且链路 up 时，每 2s 发一次 ARP
+         * 请求；连续 3 次无应答（6s）判定 TX 静默死。
+         * 两级恢复：第一级=网络热愈（ETH 外设复位，委托 EthIf 执行，不重启
+         * 应用）；热愈后加速到 1s 节拍复检，仍连续 3 次无应答 → 第二级受控
+         * 重启。对端离线（近期无 RX）时不探测，避免把"平台没开"误判成
+         * "我们发不出去"。 */
+        static uint32_t s_live_next_tick;
+        static uint32_t s_live_miss;
+        static uint32_t s_live_reply_seq;
+        static uint8_t  s_live_probing;
+        static uint8_t  s_hot_heal_tried;
+        if ((netif_default != NULL) && netif_is_up(netif_default)
+            && (s_peer_ip != 0U)
+            && ((now_ticks - s_peer_tick) < ETH_LIVENESS_PEER_MS)
+            && (s_eth_degraded == 0U)) {
+            if (now_ticks >= s_live_next_tick) {
+                s_live_next_tick = now_ticks
+                        + ((s_hot_heal_tried != 0U) ? 1000U : ETH_LIVENESS_PROBE_MS);
+                if (s_live_probing != 0U) {
+                    if (s_arp_reply_seq != s_live_reply_seq) {
+                        s_live_miss      = 0U;
+                        s_hot_heal_tried = 0U; /* 对端应答恢复：下一轮重新给热愈机会 */
+                    } else {
+                        s_live_miss++;
+                    }
+                }
+                s_live_reply_seq = s_arp_reply_seq;
+                if (s_live_miss >= ETH_LIVENESS_MISS_MAX) {
+                    uint16_t lr   = ETH_WEDGE_LIVENESS;
+                    uint32_t ldsr = heth.Instance->DMASR;
+                    if (s_hot_heal_tried == 0U) {
+                        /* 第一级：网络热愈（不重启应用）。委托 EthIf 线程执行，
+                         * 绝不在本任务内做（会阻塞看门狗心跳触发 IWDG）。 */
+                        s_hot_heal_tried   = 1U;
+                        s_live_miss        = 0U;
+                        s_live_probing     = 0U;
+                        s_eth_hot_reset_req = 1U;
+                        SEGGER_RTT_printf(0, "H t=%u ip=%08X dsr=%08X\n",
+                                (unsigned)now_ticks, (unsigned)s_peer_ip,
+                                (unsigned)ldsr);
+                        (void)osSemaphoreRelease(RxPktSemaphore);
+                    } else {
+                        /* 第二级：热愈后仍无应答 → 受控重启 */
+                        SEGGER_RTT_printf(0, "L t=%u ip=%08X miss=%u dsr=%08X\n",
+                                (unsigned)now_ticks, (unsigned)s_peer_ip,
+                                (unsigned)s_live_miss, (unsigned)ldsr);
+                        eth_wedge_record(lr, ldsr);
+                        s_live_miss      = 0U;
+                        s_live_probing   = 0U;
+                        s_live_next_tick = now_ticks + 60000U; /* 降级时避免反复 */
+                        eth_wedge_try_reboot(lr, ldsr);
+                    }
+                } else if (tcpip_try_callback(eth_liveness_arp_cb, NULL) == ERR_OK) {
+                    s_live_probing = 1U;
+                } else {
+                    s_live_next_tick = now_ticks + 500U; /* 回调队列满，稍后重试 */
+                }
+            }
+        } else {
+            s_live_miss    = 0U;
+            s_live_probing = 0U;
         }
 
         uint32_t dmasr = heth.Instance->DMASR;
@@ -926,24 +1252,17 @@ static void eth_watchdog_task(void *argument)
             s_wedge_first_reason = reason;
         }
         uint32_t persist = now_t - s_wedge_since;
-        if (persist >= ETH_WEDGE_REBOOT_MS && s_eth_degraded == 0U) {
-            /* 重症兜底：原因写入 RTC 备份寄存器（复位不丢）后整机复位。
-             * 启动时回读标记 → 事件环 + g_eth_reboot_recoveries。
-             * 现场语义：可以死，但不能一直死（5s 预算内恢复）。
-             * 连续重启 ≥3 次仍异常 → 降级：不再整机重启（留在轻量恢复循环，
-             * 网络可能仍不可用，但设备保持在线可诊断，避免无限重启）。 */
-            pl_rtc_handle_t h = pl_rtc_get_handle();
-            uint32_t cnt = pl_rtc_bkup_read(h, ETH_WEDGE_RTC_CNT_REG);
-            if (cnt >= ETH_WEDGE_MAX_REBOOTS) {
-                s_eth_degraded = 1U;
-                SEGGER_RTT_printf(0, "D t=%u cnt=%u r=%04X\n",
-                        (unsigned)now_t, (unsigned)cnt, (unsigned)reason);
-            } else {
-                pl_rtc_bkup_write(h, ETH_WEDGE_RTC_CNT_REG, cnt + 1U);
-                eth_wedge_mark_reboot(s_wedge_first_reason, dmasr);
-                pl_system_reset();
-                /* 不复返 */
-            }
+        /* RX_CLOSING 前兆（风暴后 RX DMA 关闭描述符卡死，>2s 无帧完成）：
+         * 台架实测 DMA/MAC 重建 + PHY 软复位都无法恢复发送通路，只有整机
+         * 受控重启能恢复（2026-11-30）。直接升级到重症分支立即重启，不再
+         * 等 4s 计时；DR6 连续重启上限/降级策略保持不变。 */
+        if ((reason & ETH_WEDGE_RX_CLOSING) != 0U) {
+            persist = ETH_WEDGE_REBOOT_MS;
+        }
+        if (persist >= ETH_WEDGE_REBOOT_MS) {
+            /* 重症兜底：原因写 RTC 备份寄存器（复位不丢）后整机复位。
+             * 连续重启上限/降级在 eth_wedge_try_reboot 内统一处理。 */
+            eth_wedge_try_reboot(s_wedge_first_reason, dmasr);
         }
         if (persist >= ETH_WEDGE_REBUILD_MS
                 || g_eth_dma_fault != 0U || rx_closing_stuck) {
@@ -997,6 +1316,19 @@ void ethernetif_input(void *argument)
             }
             continue;
         }
+        /* 网络热愈（看门狗委托）：ETH 外设复位 + 完整重初始化，不重启应用。
+         * 只在楔死时被请求，一次执行；限频保护同重建。 */
+        if (s_eth_hot_reset_req != 0U) {
+            s_eth_hot_reset_req = 0U;
+            uint32_t now_t = osKernelGetTickCount();
+            int32_t hr = -3; /* 限频期内跳过 */
+            if ((now_t - s_last_rebuild_tick) >= ETH_REBUILD_MIN_INTERVAL_MS) {
+                s_last_rebuild_tick = now_t;
+                hr = eth_mac_hot_reset();
+            }
+            SEGGER_RTT_printf(0, "M t=%u res=%d\n", (unsigned)now_t, (int)hr);
+            continue;
+        }
         /* 突发配额让出：本线程 osPriorityRealtime，异常帧/风暴洪泛时
          * RX 信号量持续就绪，若一次排空到底会饿死 Normal 的 tcpip 线程
          * （ping 不答）与 Low 的喂狗任务（IWDG 复位）。
@@ -1007,6 +1339,7 @@ void ethernetif_input(void *argument)
             p = low_level_input(netif);
             if (p != NULL) {
                 drained++;
+                eth_liveness_rx_probe(p); /* 学习对端 IP / 统计 ARP 应答（只读首片） */
                 if (netif->input(p, netif) != ERR_OK) {
                     pbuf_free(p);
                 }
@@ -1198,22 +1531,22 @@ int32_t pl_eth_phy_io_deinit(void)
     return 0;
 }
 
-/** @brief 通过 MDIO 读取 PHY 寄存器 */
+/** @brief 通过 MDIO 读取 PHY 寄存器（与恢复路径的 PHY 复位串行） */
 int32_t pl_eth_phy_io_read_reg(uint32_t DevAddr, uint32_t RegAddr, uint32_t *pRegVal)
 {
-    if (HAL_ETH_ReadPHYRegister(&heth, DevAddr, RegAddr, pRegVal) != HAL_OK) {
-        return -1;
-    }
-    return 0;
+    MDIO_LOCK();
+    HAL_StatusTypeDef st = HAL_ETH_ReadPHYRegister(&heth, DevAddr, RegAddr, pRegVal);
+    MDIO_UNLOCK();
+    return (st == HAL_OK) ? 0 : -1;
 }
 
-/** @brief 通过 MDIO 写入 PHY 寄存器 */
+/** @brief 通过 MDIO 写入 PHY 寄存器（与恢复路径的 PHY 复位串行） */
 int32_t pl_eth_phy_io_write_reg(uint32_t DevAddr, uint32_t RegAddr, uint32_t RegVal)
 {
-    if (HAL_ETH_WritePHYRegister(&heth, DevAddr, RegAddr, RegVal) != HAL_OK) {
-        return -1;
-    }
-    return 0;
+    MDIO_LOCK();
+    HAL_StatusTypeDef st = HAL_ETH_WritePHYRegister(&heth, DevAddr, RegAddr, RegVal);
+    MDIO_UNLOCK();
+    return (st == HAL_OK) ? 0 : -1;
 }
 
 /** @brief 获取系统时间戳（供 Device 层 PHY 驱动内部定时使用） */
@@ -1242,12 +1575,13 @@ void ethernet_link_thread(void *argument)
         PHYLinkState = g_phy_get_link();
 
         if (netif_is_link_up(netif) && (PHYLinkState == PL_ETH_LINK_DOWN)) {
-            /* 链路断开：Stop/Start 与重建/轻量恢复串行（R1：防并发撕裂） */
+            /* 链路断开：Stop_IT 与重建/轻量恢复串行；netif 状态切换在锁外
+             * （同链路恢复分支的死锁规避，见下）。 */
             ETH_CTRL_LOCK();
             HAL_ETH_Stop_IT(&heth);
+            ETH_CTRL_UNLOCK();
             netif_set_down(netif);
             netif_set_link_down(netif);
-            ETH_CTRL_UNLOCK();
         } else if (!netif_is_link_up(netif) && (PHYLinkState > PL_ETH_LINK_DOWN)) {
             /* 链路恢复，获取协商结果 */
             switch (PHYLinkState) {
@@ -1276,16 +1610,21 @@ void ethernet_link_thread(void *argument)
             }
 
             if (linkchanged) {
-                /* 链路恢复：Stop/Start 与重建/轻量恢复串行（R1：防并发撕裂） */
+                /* 链路恢复：DMA/MAC 的 Stop/Start 与重建/轻量恢复串行
+                 * （R1：防并发撕裂）。**netif 状态切换必须在锁外**：
+                 * netif_set_link_up 会同步触发链路回调 → 应用层 netconn_connect
+                 * 等待 tcpip 线程，而 tcpip 发送路径（low_level_output）也等
+                 * ETH_CTRL——锁内做 set_link_up 会形成 AB-BA 死锁
+                 * （2026-12-01 台架实锤：全任务阻塞、idle 空转、ping 2/4 后全灭）。 */
                 ETH_CTRL_LOCK();
                 HAL_ETH_GetMACConfig(&heth, &MACConf);
                 MACConf.DuplexMode = duplex;
                 MACConf.Speed      = speed;
                 HAL_ETH_SetMACConfig(&heth, &MACConf);
                 HAL_ETH_Start_IT(&heth);
+                ETH_CTRL_UNLOCK();
                 netif_set_up(netif);
                 netif_set_link_up(netif);
-                ETH_CTRL_UNLOCK();
             }
         }
 

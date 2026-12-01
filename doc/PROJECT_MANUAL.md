@@ -1251,6 +1251,22 @@ udp_task: 绑定端口→循环{创建 udp_connect_task→等待信号量→销�
 
 PHY 寄存器操作、自动协商、链路状态检测。通过 IO 上下文注入（`pl_eth_phy_io_*` 函数指针）与 MAC 层解耦。`dev_dp83848.h`（~249 行）定义完整 PHY 寄存器映射和 15+ 操作 API。
 
+### ETH 网络恢复：两级（热愈 → 受控重启，2026-12-01）
+
+**背景**：风暴/洪泛后存在「MAC 认为发完、RX 一直在收、帧却上不了线」的静默楔死：DMA/MAC 寄存器、描述符、链路全部健康，旧判据（RBUS/RPSS/TUS/TBUS/60s 零帧）全盲。台架实证该锁存能扛过 DMA Stop/Start、`DMABMR.SR`、描述符重建和 **PHY 软复位**，只有 ETH 外设复位/整机复位能清。
+
+**判据（EthWdg，500ms 轮询）**：ARP 活性探测——向最近通信过的**同子网**对端每 2s 发一次 ARP 请求；连续 3 次无应答（6s）判定 TX 静默死。仅当对端最近 30s 内给我方发过帧时探测（对端离线不重启，避免误判）；对端 IP 只接受本子网源地址（防其它网段杂帧劫持——2026-11-30 台架实证 172.32.x 杂帧曾导致误重启）。
+
+**第一级：网络热愈（不重启应用）**。看门狗置 `s_eth_hot_reset_req` 并释放 RX 信号量，委托 **EthIf 线程**执行 `eth_mac_hot_reset()`：RCC `ETHMACRST` 外设复位脉冲 → 完整 `HAL_ETH_Init`（MspInit/MAC/DMA/描述符/MAC 地址）→ 按当前 PHY 链路恢复速率/双工 → `Start_IT`。全程持 `ETH_CTRL`；RX 池只回收 DMA 仍持有（OWN=1）的描述符缓冲；在途 TX pbuf 泄漏有界。台架实测：风暴后约 2.5s 恢复、无重启、LDI 应用状态保留。
+
+**第二级：受控重启（兜底）**。热愈后探测节拍加速到 1s 复检，仍连续 3 次无应答 → 原因写入 RTC 备份寄存器后 `NVIC_SystemReset()`（DR4=标记、DR5=DMASR、DR6=连续重启计数；DR6≥3 转降级不再重启）。
+
+**并发纪律（2026-12-01 死锁实锤）**：`ETH_CTRL` 锁只包 DMA/MAC 的 Stop/Start 与 HAL 访问；**`netif_set_link_up/down` 必须在锁外**——链路线程/启动路径持锁调用会同步触发链路回调 → 应用 `netconn_connect` 等 tcpip 线程，而 tcpip 发送路径（`low_level_output`）也等 `ETH_CTRL`，形成 AB-BA 死锁（现象：全任务阻塞、idle 空转、ping 2/4 后全灭）。MDIO 由独立互斥量保护（链路线程轮询与热愈读 PHY 串行）。
+
+**观测**：RTT 行 `H`（热愈触发）/`M res=`（热愈返回码）/`L`（活性失败→兜底重启）/`D`（降级）；事件环 reason bit13=LIVENESS、bit8=REBOOT；计数器 `g_eth_rx_recoveries`/`g_eth_tx_wedges`/`g_eth_tx_drops`/`g_eth_tx_busy_retries` 可用调试器读；导出解码见 `tool/eth_wedge_dump.jlink` + `tool/eth_wedge_decode.py`。
+
+**限制**：第二级兜底路径未在台架强制触发验证；`H` 行暂未写事件环；降级态（DR6≥3）无定期重试。
+
 ### LwIP 配置要点 (`Platform/Inc/lwipopts.h`)
 
 关键参数（139 行，覆盖 `opt.h` 默认值的部分与 CubeMX 生成配置）：
