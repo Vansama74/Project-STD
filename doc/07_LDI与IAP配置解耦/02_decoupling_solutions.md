@@ -609,6 +609,7 @@ Recovery 升级包上限 `FIRMWARE_MAXLEN` 同步 768K → **640K**（`FIRMWARE_
 | 2 | 记录长度按字对齐 | `sizeof(app_ldi_int_cfg_record_t) % 4 == 0`（现 192） | 内部 Flash 按 word 编程，尾字残留 0xFF 使回读 CRC 恒失败 |
 | 3 | CRC 覆盖面按字对齐 | `offsetof(app_ldi_int_cfg_record_t, crc32) % 4 == 0`（现 188） | 硬件 CRC 按整字喂数，错位后的覆盖面与写入覆盖面不一致 |
 | 4 | Recovery 升级包上限 | `FIRMWARE_MAXLEN * 4` ≤ `5 * FLASH_SECTOR_SIZE`（640KB = 5 × 128KB，恰好等于上限） | `0x04` 按包长向上取整会多擦 Sector 11，抹掉 LDI 配置日志 |
+| 5 | Bootloader 条件 D 读 CRC 上限 | `app_info.size` ≤ `APP_MAX_SIZE_BYTES`（640KB，与第 4 条同值；`STM32F407-Bootloader` 工程 `config_info.h`） | 超限整片读 CRC 越过 1MB Flash 末端触发总线错误（2026-12-03 加固：超限直接判 App 损坏进 Recovery） |
 
 > 前 3 条由 `Application/Inc/Config/app_ldi_int_cfg.h` 的 `app_ldi_int_cfg_record_t` 布局决定；
 > 第 4 条在独立工程 `STM32F407-Recovery`（`Drivers/BSP/Cmd/cmd.h`），主应用侧不可见。

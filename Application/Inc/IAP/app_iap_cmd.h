@@ -7,11 +7,10 @@
 #include "app_udp.h"
 
 #define FLAG_FORCE_UPDATE      (uint32_t)(0x0000DEADU)
-#define FIRMWARE_MAX_FRAME_NUM (768U)
-#define FLASH_SECTOR_SIZE      (0x20000U)
 
-#define FIRMWARE_MAXLEN        (FIRMWARE_MAX_FRAME_NUM * 256U)
-#define BITMAP_SIZE            (FIRMWARE_MAX_FRAME_NUM / 8)
+/* 升级包上限常量已删除（未使用且与 Recovery 口径漂移：Recovery 为 640 帧
+ * = 640KB、Sector 6~10；本文件残留的 768 帧口径会把 Sector 11 的 LDI 配置
+ * 日志区擦掉）。升级流程实现以 STM32F407-Recovery 工程的 cmd.h 为准。 */
 
 typedef enum {
     rtn_cmd01 = (uint32_t)0x0000b401U,

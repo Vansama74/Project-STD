@@ -59,13 +59,22 @@ static void cmd_SendReData(channel_t *ch, uint32_t ReSeq, uint32_t ReCmd, uint32
 
     pIAP_ReTmp->data_crc[ReLen] = pl_crc32_calc(pl_crc_get_handle(), (uint8_t *)pIAP_ReTmp, sizeof(iap_frame_t) + U8_LEN(ReLen));
 
-    /* cmd01/cmd02 reply via broadcast */
+    /* cmd01/cmd02 reply via broadcast：应答帧由 IAP 任务异步发出，ch->src_ip 可能
+     * 已指向更新的发送方，故广播前强制改写。原实现改写后不恢复，src_ip 会一直
+     * 停留在 255.255.255.255，把随后同通道（RJ45 共享 RB）其他协议模块的应答
+     * 误发成广播——现改为发送后立即恢复。 */
+    udp_channel_t *udp = NULL;
+    uint8_t saved_ip[4];
     if (ReCmd == rtn_cmd01 || ReCmd == rtn_cmd02) {
-        udp_channel_t *udp = container_of(ch, udp_channel_t, me);
-        memset(udp->src_ip, 0xFF, 4); /* 255.255.255.255 广播 */
+        udp = container_of(ch, udp_channel_t, me);
+        memcpy(saved_ip, udp->src_ip, sizeof(saved_ip));
+        memset(udp->src_ip, 0xFF, sizeof(saved_ip)); /* 255.255.255.255 广播 */
     }
 
     channel_send(ch, (uint8_t *)pIAP_ReTmp, sizeof(iap_frame_t) + U8_LEN(ReLen) + sizeof(uint32_t));
+
+    if (udp != NULL)
+        memcpy(udp->src_ip, saved_ip, sizeof(saved_ip));
 }
 
 /* ---- Command handlers (0x00 ~ 0x07) ---- */
@@ -95,6 +104,14 @@ static void cmd_ReportIp_01(channel_t *ch, iap_frame_t *IAP_Data)
 /** @brief 0x02: Force modify IP and write to Flash */
 static void cmd_ForceModifyIP_02(channel_t *ch, iap_frame_t *IAP_Data)
 {
+    /* 载荷不足 4 word 的 02 帧不合法：data_crc 读到的是队列缓冲残值，可能
+     * 凑巧通过 net_valid 校验写出垃圾 IP。拒绝并回失败码（与非法配置同语义）。 */
+    if (IAP_Data->len < 4) {
+        uint32_t result = 1;
+        cmd_SendReData(ch, IAP_Data->seq, rtn_cmd02, 1, &result);
+        return;
+    }
+
     uint32_t TmpData[4] = {0};
     memcpy(TmpData, IAP_Data->data_crc, sizeof(TmpData));
 
