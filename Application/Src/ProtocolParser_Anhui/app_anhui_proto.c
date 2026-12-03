@@ -26,6 +26,11 @@
  * CCM 占 1124B。任务栈仅被 CPU 访问，不经 DMA。 */
 PL_TASK_STATIC_STORAGE(anhui_handle, 256);
 
+/* ---- 字号声明（共享描述符字段）----
+ * 本协议渲染口径统一 16 点阵；声明值非 0 覆盖板级默认，判定唯一在
+ * app_proto_effective_font_size（本机字库不支持该字号时自动回落板级默认）。 */
+#define ANHUI_FONT_SIZE (16U)
+
 /* 地区协议通道 RB：与青海/RLS/四川三协议/山东/贵州/云南等同槽 weak 合并 */
 RB_PROVIDE_WEAK(rb_provide_rs485, RB_SIZE_RS485);
 RB_PROVIDE_WEAK(rb_provide_rs232, RB_SIZE_RS232);
@@ -88,6 +93,12 @@ void anhui_proto_init(void)
     if (s_anhui_mask_rs232 != 0)
         app_proto_set_frame_queue(s_anhui_mask_rs232, s_anhui_queue);
 
+    /* 字号声明（共享描述符字段）：本协议统一 16 点阵，覆盖板级默认。
+     * 双通道各 mask 独立声明；生效判定唯一在 app_proto_effective_font_size。 */
+    app_proto_declare_font_size(s_anhui_mask, ANHUI_FONT_SIZE);
+    if (s_anhui_mask_rs232 != 0)
+        app_proto_declare_font_size(s_anhui_mask_rs232, ANHUI_FONT_SIZE);
+
     static const osThreadAttr_t s_anhui_task_attr = {
         .name       = "anhui_handle_task",
         .priority   = osPriorityNormal,
@@ -96,6 +107,19 @@ void anhui_proto_init(void)
     osThreadNew(anhui_proto_handle_task, NULL, &s_anhui_task_attr);
 }
 sw_app_initcall(anhui_proto_init);
+
+/**
+ * @brief 本协议生效字号（像素）：声明可用优先，否则板级默认。
+ *
+ * 渲染调用点固定经此取值（不写死字号）：双通道 mask 取任一已注册者查询，
+ * 两 mask 在 init 中声明了同一字号；模块未激活（mask 全 0）或本机字库不支持
+ * 16 点阵时，查询回落板级默认。
+ */
+uint8_t anhui_effective_font_size(void)
+{
+    proto_mask_t mask = (s_anhui_mask != 0) ? s_anhui_mask : s_anhui_mask_rs232;
+    return app_proto_effective_font_size(mask);
+}
 
 /**
  * @brief 安徽协议帧探测（PURE 函数契约：只 peek，无副作用）。

@@ -14,6 +14,7 @@
 #include "bit_utils.h"
 #include "initcall.h"
 #include "app_factory_test.h"
+#include "app_render.h" /* app_render_font_size_supported：生效字号判定的「本机支持」判据 */
 #include "pl_task_static.h"
 
 /* ---- WAIT 头阻塞预算（any_wait 强制重同步阈值）----
@@ -174,6 +175,43 @@ void app_proto_set_frame_queue(proto_mask_t mask, osMessageQueueId_t queue)
     uint8_t idx = proto_index(mask);
     if (idx >= PROTO_MAX_COUNT) return;
     g_dispatch.frame_queue[idx] = queue;
+}
+
+/**
+ * @brief 声明协议字号（0 = 未指定 → 板级默认；非 0 = 覆盖）
+ * @param mask      协议掩码
+ * @param font_size 像素字号
+ *
+ * 共享描述符字段，判定唯一在 app_proto_effective_font_size——解析器不再各自
+ * 硬编码字号（如安徽曾写死 24 点阵，板级无法限制为 16）。
+ */
+void app_proto_declare_font_size(proto_mask_t mask, uint8_t font_size)
+{
+    uint8_t idx = proto_index(mask);
+    if (idx >= PROTO_MAX_COUNT) return;
+    g_dispatch.proto_font_size[idx] = font_size;
+}
+
+/**
+ * @brief 取协议生效字号（「板级默认 / 协议声明」的唯一判定入口）
+ * @param  mask 协议掩码
+ * @return 声明值非 0 且本机字库支持 → 声明值；否则板级默认 APP_PROTO_FONT_SIZE_BOARD
+ *
+ * 判据：声明值 0（未声明）或 app_render_font_size_supported() 判本机不支持 →
+ * 回落板级默认，同时不改写协议侧的声明值（下次仍按原声明重判）。
+ * 每次调用重新计算，不做「用完恢复」的临时保存：回到默认画面/切换协议后
+ * 天然按板级默认或新协议声明重新取值，无粘滞状态。
+ */
+uint8_t app_proto_effective_font_size(proto_mask_t mask)
+{
+    uint8_t idx = proto_index(mask);
+    if (idx >= PROTO_MAX_COUNT)
+        return (uint8_t)APP_PROTO_FONT_SIZE_BOARD;
+
+    uint8_t declared = g_dispatch.proto_font_size[idx];
+    if (declared != 0U && app_render_font_size_supported((font_size_t)declared))
+        return declared;
+    return (uint8_t)APP_PROTO_FONT_SIZE_BOARD;
 }
 
 /**

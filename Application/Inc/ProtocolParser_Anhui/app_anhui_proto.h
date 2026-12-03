@@ -160,6 +160,16 @@ void anhui_execute_cmd(channel_t *ch, const anhui_parsed_cmd_t *cmd);
 void anhui_proto_handle_task(void *argument);
 
 /**
+ * @brief  本协议生效字号（像素）。
+ * @return 板级默认 / 本协议声明值（现行 16 点阵）。
+ *
+ * 协议在 init 中通过共享描述符声明字号（app_proto_declare_font_size），
+ * 判定唯一在 app_proto_effective_font_size（声明可用优先，否则板级默认），
+ * 渲染调用点不写死字号；每次渲染调用重新取值，无粘滞状态。
+ */
+uint8_t anhui_effective_font_size(void);
+
+/**
  * @brief  安徽协议初始化入口。
  */
 void anhui_proto_init(void);

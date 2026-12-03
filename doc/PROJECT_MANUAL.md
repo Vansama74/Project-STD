@@ -65,7 +65,7 @@ STM32F407ZGTx 嵌入式项目，工具链 `arm-none-eabi-gcc`，C23 标准。
 - **烧录**：`openocd -f ./Compiler/stm32f407zg.cfg -c "init; halt; program E:/3833024/build/Project_STD/Debug/Project_STD.hex verify reset exit"`
 - **整片擦除**：`openocd -f ./Compiler/stm32f407zg.cfg -c "init; halt; stm32f4x unlock 0; stm32f4x mass_erase 0; shutdown"`
 - **J-Link 一键烧录**：`bash tool/flash_all.sh`（Bootloader + Recovery + 主固件一次 J-Link 会话烧完，**默认烧后擦除 Sector1（0x08004000~0x08007FFF）恢复出厂配置态**；`--keep-config` 保留板级配置；`--erase` 整片擦除；`--verify` 校验；`--dry-run` 预览命令不烧录；**默认读 `build/Project_STD/Debug/Project_STD.hex`（= `E:\3833024\build\...`）——非 `Debug` target 必须显式 `-a ../build/Project_STD/<Target>/Project_STD.hex`，否则烧错镜像**）
-- **调试期烧录陷阱（已规避）**：Bootloader 条件 D（非 debug 模式）校验 Sector1 记录 `app_info.size/crc32` 与 `0x08040000` 实机固件 CRC 是否一致，`app_info.size/crc32` 真实值只由 Recovery 升级流程写入（`app_info.version` 由主固件启动时从 PROGRAM_CODE 落库，供 IAP 0x03 上报）。一旦 Recovery 成功升级过一次，再用 J-Link/EIDE 直接重烧主固件而不更新 Sector1 → 条件 D 校验失配 → Bootloader 判「App 损坏」→ 设备永远进 Recovery。**纪律：任何烧录器（J-Link/OpenOCD/EIDE）烧完主固件后必须擦除 Sector1 恢复出厂态**——Sector1 空 → Bootloader 走条件 C（出厂初始化）→ 正常跳主固件；net_cfg 丢失副作用可接受，主固件上电 `ldi_ctx_init` 从 Sector 11 LDI 配置记录同步回写（空扇区自动完整初始化）。`tool/flash_all.sh` 已默认执行该纪律；手动烧录/单固件烧录同样遵守「烧完擦 Sector1」。
+- **调试期烧录陷阱（已规避）**：Bootloader 条件 D（非 debug 模式）校验 Sector1 记录 `app_info.size/crc32` 与 `0x08040000` 实机固件 CRC 是否一致，`app_info.size/crc32` 真实值只由 Recovery 升级流程写入（`app_info.version` 由主固件启动时从 PROGRAM_CODE 落库，供 IAP 0x03 上报）。**（2026-12-03 加固：`app_info.size` 超过 640KB 契约（Bootloader `APP_MAX_SIZE_BYTES`，与 Recovery 升级包上限同值）的记录不再整片读 CRC——越界读会越过 1MB Flash 末端触发总线错误（HardFault→IWDG→崩溃计数兜底），直接判 App 损坏进 Recovery；size==0 出厂哨兵（crc32=0xFFFFFFFF）不受影响）**。一旦 Recovery 成功升级过一次，再用 J-Link/EIDE 直接重烧主固件而不更新 Sector1 → 条件 D 校验失配 → Bootloader 判「App 损坏」→ 设备永远进 Recovery。**纪律：任何烧录器（J-Link/OpenOCD/EIDE）烧完主固件后必须擦除 Sector1 恢复出厂态**——Sector1 空 → Bootloader 走条件 C（出厂初始化）→ 正常跳主固件；net_cfg 丢失副作用可接受，主固件上电 `ldi_ctx_init` 从 Sector 11 LDI 配置记录同步回写（空扇区自动完整初始化）。`tool/flash_all.sh` 已默认执行该纪律；手动烧录/单固件烧录同样遵守「烧完擦 Sector1」。
 - **三固件同步烧录纪律（方案 B 布局变更，2026-08-21）**：方案 B 把 Sector1 记录从 68B 扩到 72B（`NetConfig_t` 新增 `udp_port`，`config_crc` 偏移 64→68，Bootloader/Recovery 的 `config_info.h` 已同步修改）。**设备上 Bootloader/Recovery 若仍是旧 68B 布局（未随主固件重烧）**：旧 Bootloader 按旧偏移读 `config_crc`（读到新记录的 `udp_port` 字段）→ 判 CRC 失配 → 重建**旧布局**出厂记录；主固件按 72B 读又失配 → 反复自愈改写，两布局交替重建、Sector1 永不稳定（网络配置回出厂态；残留升级中间态还可能被旧 Bootloader 条件 A/B/D 误判 → 设备陷 Recovery、主固件不运行 → UDP 10011/20103 全部无响应，LDI 搜索/CQ 业务均失效）。**纪律：方案 B 后三固件必须同步烧录（`tool/flash_all.sh` 一次 J-Link 会话）**，单固件重烧后按惯例擦 Sector1。
 - **0x03 版本为空判断路径**：现场 IAP 0x03 上报 `app_info.version` 全 0 时，按序判断：
   ① 看 IAP 0x03 应答的 `size`/`update_sta` 字段——**（原判据为 RTT `[fwver]` 日志，该打印已随 2026-09-29
@@ -146,7 +146,7 @@ SRAM (128KB, 0x20000000) — Debug 全协议构建 **129080B / 131072B（98.5%�
 ├─ ucHeap           **36KB** FreeRTOS heap_4（**2026-09-17 起**：23 个常驻任务栈 + TCB 与空闲/定时器内核缓冲已下沉 CCMRAM，堆只需承载「没静态化的任务」——`init_task`/`half_sec_task`/LwIP 自带任务/通道监听任务/每连接任务/惰性自检任务；启动期峰值余量 **23480B**，账见 06/04 §8）
 ├─ 协议 RB          RJ45 **1536** / RS485 **768** / RS232 **768**（三槽 provide）
 ├─ UART DMA         RS485/RS232 各 **1280**（乒乓 640×2；无 RS232_1 DMA）
-├─ 帧 queue 静态    IAP2 / LDI4 / QH3 / RLS2 / AH3 / SC_ETC3 / SC_MTC3 / SC_OL3 / SD3 / GZ3 / YN3 / ANHUI3 / GZ_OL3 / **YN_OL3** / **MM3** / **XJ3**（不占 ucHeap；**CQ 与 GZ_OL、YN_OL、MM、XJ 队列例外置 CCMRAM**）
+├─ 帧 queue 静态    IAP2 / LDI4 / QH3 / RLS2 / AH3 / SC_ETC3 / SC_MTC3 / SC_OL3 / SD3 / GZ3 / YN3 / ANHUI3 / GZ_OL3 / **YN_OL3** / **MM3** / **XJ3**（不占 ucHeap；**GZ_OL、YN_OL、MM、XJ 队列例外置 CCMRAM；CQ 已于 2026-12-01 回迁 SRAM 静态 + 任务栈动态，见例外 1**）
 ├─ app_scroll 槽位  s_slots[4] **360B** + 事件/双互斥/任务句柄 16B（2026-09-08 ④a/⑤ 起 376B；scroll_task 栈 1KB **静态落 CCMRAM**——惰性创建但全生命周期只建一次）
 ├─ RTT               **SEGGER RTT 底层保留/已恢复**（2026-09-29 第二轮；`_acUpBuffer` 1KB + `_acDownBuffer` 16B + `_SEGGER_RTT` 控制块 168B = **1208B**）；W25 sec、s_dma_bounce 等
 └─ _user_heap_stack newlib + MSP 预留（链接期下限 512B + 2KB，2026-09-04 由 1KB+2.5KB 收紧）
@@ -167,6 +167,10 @@ CCMRAM (64KB, 0x10000000, NOLOAD) — 占用数字以 `doc/06_SRAM内部分数�
 │   `nm` 实证 25 个静态栈全在 `0x1000_xxxx`；CPU 独占访问、不经 DMA，放置安全（doc/06-04 §8）
 ├─ 例外 1（2026-08-20）：CQ 协议帧队列/缓冲 **6377B**（s_cq_queue_buf 3156 + queue_cb 80 +
 │   任务帧缓冲 1052 + JSON/文本缓冲 2089；SRAM 全协议构建余量不足，CPU 独占访问无 DMA）
+│   **〔2026-12-01 撤销〕**：3×4 屏 CCM 满，CQ 缓冲回迁 SRAM 静态（+6377B）、处理/定时任务栈
+│   转动态 ucHeap（+2288B 运行时，创建点判空）；SRAM 缺口由 `app_render` 持久化缓冲收紧
+│   补足（4096→3072，−2042B）。实测（EIDE Debug = 1-577 3×4 + LDI + CQ）：
+│   SRAM 130808B（余 264B）、CCM 64476B（余 1060B），见 doc/06-04 文末修订。
 ├─ 例外 2（2026-09-14）：贵州治超（GZ_OL）队列/控制块/任务帧缓冲 **1136B**（792 + 80 + 264；
 │   `PROTO=ALL` 口径 SRAM 余量仅数百 B 放不下；CPU 独占访问无 DMA）
 ├─ 例外 3（2026-09-17）：云南治超（YN_OL）队列/控制块/任务帧缓冲 **1152B**（801 + 80 + 267 +
@@ -187,7 +191,7 @@ CCMRAM (64KB, 0x10000000, NOLOAD) — 占用数字以 `doc/06_SRAM内部分数�
 
 ## 闪存扇区职能地图
 
-> **当前状态**：Bootloader 与 Recovery 已作为独立工程部署（workspace 内 `STM32F407-Bootloader-master` / `STM32F407-Recovery-master`）。主固件已从 `0x08040000` 链接（Sector 6~11，768K，`Compiler/STM32F407XX_FLASH.ld`），并在 `Core/Src/main.c` 中 `SCB->VTOR = FLASH_BASE | 0x40000` 重定位向量表。
+> **当前状态**：Bootloader 与 Recovery 已作为独立工程部署（workspace 内 `STM32F407-Bootloader` / `STM32F407-Recovery`）。主固件已从 `0x08040000` 链接（Sector 6~10，640K，`Compiler/STM32F407XX_FLASH.ld`，2026-11-24 由 768K 收窄），并在 `Core/Src/main.c` 中 `SCB->VTOR = FLASH_BASE | 0x40000` 重定位向量表。
 
 | 扇区 | 地址 | 大小 | 内容 | 读写方式 |
 |---|---|---|---|---|
@@ -201,7 +205,10 @@ CCMRAM (64KB, 0x10000000, NOLOAD) — 占用数字以 `doc/06_SRAM内部分数�
 > 记录布局的不变量（v2/v1 记录 ≤ 槽 256B、长度与 `crc32` 偏移 4 字节对齐）与
 > Recovery 升级包上限（`FIRMWARE_MAXLEN * 4` ≤ 5 × 128KB）源码只留契约注释，判定依据见
 > `doc/07_LDI与IAP配置解耦/02_decoupling_solutions.md` §18.1——改 `app_flash_ldi_cfg_info_t`
-> 字段或 `FIRMWARE_MAX_FRAME_NUM` 前须按该表复算。
+> 字段前须按该表复算。**（2026-12-03：主应用侧残留的 `FIRMWARE_MAXLEN` /
+> `FIRMWARE_MAX_FRAME_NUM` / `BITMAP_SIZE` 常量已删除（未使用且与 Recovery 768→640 口径
+> 漂移），升级包上限唯一口径 = Recovery 工程 `Drivers/BSP/Cmd/cmd.h`；Bootloader 条件 D
+> 同值上限 = `config_info.h` 的 `APP_MAX_SIZE_BYTES`。）**
 > Recovery 升级包上限同步 640K（擦除只落 Sector 6~10）。整片擦除（`erase chip` / 量产全擦）
 > 会出厂化 Sector1 网络四项与身份镜像（Sector1 同亡）；lane/cert/host/模块表由迁移垫片
 > （doc/07 §18.4）从 W25 旧记录自动恢复（W25 旧记录被乒乓轮转擦除前有效）；
@@ -848,7 +855,7 @@ app_render(&(render_cfg_t){
 | `app_gz_ol_proto` | 协议 | RS485 + RS232 | `sw_app_initcall` | **贵州治超屏协议**（"TCLY" 帧族 `54 43 4C 59` + 长度 2B 小端 = 整帧长 + 命令 4B + 载荷 + `0x00`，无校验；8 命令 0x10/0x20/0x30/0x40/0x50/0x60/0x70 出站/0x80；**`0x40`/`0x50`/`0x70` 端口字段＝高字节在前 BE16（2026-09-15 用户裁决，`27 2C`=10028，仅此字段）**；队列 1136B **置 CCMRAM**；上电三行绿字由 `app_gz_ol_proto_default.c` 注册；渲染持 `app_scroll_render_lock`；帧头 0x54 全槽唯一→无需 EIDE 互斥；详见 doc/14 §13.5.1） |
 | `app_xj_proto` | 协议 | **RS485 + RS232（双槽）** | `sw_app_initcall` | **新疆费额显示器协议**（**协议文档 = PDF 全文「费额显示器通讯协议 2020 年」**；帧 `FF DC` + 长度(1B = **整帧总长**) + 命令字 + 载荷 + BCC(1B)，帧长 **5~106**、无转义、入向无应答但 `'D'/'C'/'Z'/'P'` 回 5B 应答；**14 命令** `'T'` 彩色文本 / `'O'` 心跳 / `'D'` 行显示(23)与全屏(7+16N, N=2~6) / `'E'`绿 / `'F'`红 / `'G'`双灯亮 / `'H'`双灯灭 / `'J'`报警开 / `'K'`报警关 / `'Z'`查询 / `'P'`位图显示 / `'V'` TTS / `'S'` 语音(四帧长) / `'C'` 清屏（`'B'` 不实现）；`'T'`/`'D'` **严格 16 字节/行**（GBK 跨边界整字让位；屏外行由显示层裁剪）、**颜色 = R/G/B 各 ≥128 位掩码**、**亮度 0 = 恢复光敏自动 / 1~255 → 8 档**、**心跳 15s 超时 → 红字「系统维护中」居中**（`XJ_FAULT_SCREEN` 默认 1；500ms 节拍不新建任务；收到任意有效帧即解除并清屏一次）、`'V'` 文本直送 `dev_rs232_voice`（忽略音色）、`'S'` 编号 0xA0/0xB0~0xB6 → 8 条中文文案表；**队列体/cb/任务帧缓冲 + 任务栈/TCB 落 CCMRAM**（1668B）；**自备 RS485/RS232 两槽 `RB_PROVIDE_WEAK` 槽体 + acquire**（单协议目标必需：原 acquire-only 在「IAP+LDI+新疆」下静默不注册、串口通道也不启动 → 现场「发帧零反应」根因）；与四川治超 RS232/RS485 首字节 `0xFF` 重叠 → 「第二字节 `0xDC` + 长度 ≤106 + 命令字白名单 + BCC」四重隔离，**无需 EIDE 互斥、不定义 `g_brace_proto_guard`**；详见 doc/19） |
 | `app_gx_proto` | 协议 | **RS485 + RS232（双槽）** | `sw_app_initcall` | **广西费显协议**（`AA + addr + BB + 双字节命令 + data + FF`；**8 组命令码 / 10 条逻辑命令**：`51 54` 显示（`0xFF` 定界、文本 ≤192B、`[5]` 累加和 v1 不校验、播放方式/速度/停留忽略）、`4B 4C` 亮度 0/1/2/3→8/6/4/2 并挂起光敏、`4B 5A` 车道灯/报警六三元组、`56 4F` 礼貌语/收费语音（`您好,请交费` + 按分格式化）、`01 01` 全屏（03 丢弃）、`02 02` 版本（`版本:`+`PROGRAM_CODE`）、`03 03` 开机界面（103B 6×16B、仅运行态、到期恢复；**模块不注册默认画面**，未收到 `03 03` 时显示项目通用默认画面「欢迎行驶 / 高速公路」）、`04 04` 字体字号（模块内状态）；**回 `0x1B` 的命令 = 51 54 / 4B 4C / 4B 5A / 56 4F / 03 03，从收帧通道原路回**；总显示时间用处理任务 500ms 队列节拍判定（不新建任务）；屏体 192×96 + `dev_display_1_969.c`；**自备 RS485/RS232 两槽 `RB_PROVIDE_WEAK` 槽体 + acquire**；队列体/cb/帧缓冲 + 任务栈/TCB 置 CCMRAM（实测 2056B）；`0xAA` 三槽唯一 → 免 EIDE 互斥；**EIDE `Base` 基线排除、`Debug` 已编入**（2026-10-20 落盘；`Base` 仍排除本目录，点选配方见 `doc/构建开关总表.md` §7.2 第 11 条 / doc/21 §5）；详见 doc/21） |
-| `app_cq_proto` | 协议 | UDP_CQ（业务 20103）+ UDP（搜索 10011，RJ45 共享 RB） | `sw_app_initcall` | 重庆高速二代费显协议（JSON `{` + 12B 二进制；队列/缓冲置 CCMRAM；**心跳故障屏开关 `CQ_FAULT_SCREEN`（1 开 / 0 关）：PROTO_CHONGQING 默认开、共存构建默认关（他省上位机不发 syn1），可 `-DCQ_FAULT_SCREEN=1/0` 覆盖，见 doc/03 PartB B.7.2；旧名 CQ_FAULT_SCREEN_ENABLED / CQ_FAULT_SCREEN_FORCE_ON 已废弃**） |
+| `app_cq_proto` | 协议 | UDP_CQ（业务 20103）+ UDP（搜索 10011，RJ45 共享 RB） | `sw_app_initcall` | 重庆高速二代费显协议（JSON `{` + 12B 二进制；队列/缓冲置 SRAM（2026-12-01 由 CCMRAM 回迁）；**心跳故障屏开关 `CQ_FAULT_SCREEN`（1 开 / 0 关）：PROTO_CHONGQING 默认开、共存构建默认关（他省上位机不发 syn1），可 `-DCQ_FAULT_SCREEN=1/0` 覆盖，见 doc/03 PartB B.7.2；旧名 CQ_FAULT_SCREEN_ENABLED / CQ_FAULT_SCREEN_FORCE_ON 已废弃**） |
 | `app_uart_baud` | 应用 | — | `sw_app_initcall` | DIP1 波特率选择与运行态切换（RS232+RS485） |
 | `app_rls` | 协议 | RS485 | `sw_app_initcall` | RLS 重庆高速二代费显协议 |
 | `app_vms_ctrl` | 协议 | (LDI 子模块) | — | VMS 情报板控制（LDI→Render 桥接） |
@@ -918,7 +925,7 @@ app_render(&(render_cfg_t){
 - **WAIT 头阻塞预算 + 空闲滴答（2026-10-15）**：帧头匹配但数据未到齐时，头部前缀指纹（前 `min(4,avail)` 字节 + 字节数）在 `FRAME_WAIT_BUDGET_MS`（默认 1000ms，按物理 RB 分槽计时）内无前进 → 判「残帧卡头」强制 `rb_skip(1)` 重同步（判据**绝非** `avail` 增长）；`frame_dispatch_task` 的等待由 `osWaitForever` 改为 `DISPATCH_IDLE_POLL_MS`（默认 100ms，`#ifndef` 可覆盖）空闲滴答，**超时且无通知时**对在册 RB 兑现同一预算（同一 `_wait_budget_poll`）——总线空闲时残帧也会被清理，不必等下一次总线活动（如 3 秒心跳的 `0x0D`）把它补齐成一个「看似合法」的帧。权威说明见 doc/05 §3.1、开关表见 doc/构建开关总表.md §1。
 - **probe 首字节快拒**：探测函数首字节不匹配即返回 FAKE，禁止盲 WAIT 阻塞链式探测。
 
-**帧 queue 深度（静态 SRAM 队列，不占 ucHeap）**：IAP 2 / LDI 4 / QH 3 / RLS 2 / AH_MQTT 3 / SC_ETC 3 / SC_MTC 3 / SC_OL 3 / SD 3 / GZ 3 / YN 3 / ANHUI 3 / CQ 3 / GZ_OL 3 / **YN_OL 3** / **MM 3** / **XJ 3**（**CQ、GZ_OL、YN_OL、MM、XJ 队列体置 CCMRAM**，见上）。
+**帧 queue 深度（静态 SRAM 队列，不占 ucHeap）**：IAP 2 / LDI 4 / QH 3 / RLS 2 / AH_MQTT 3 / SC_ETC 3 / SC_MTC 3 / SC_OL 3 / SD 3 / GZ 3 / YN 3 / ANHUI 3 / CQ 3 / GZ_OL 3 / **YN_OL 3** / **MM 3** / **XJ 3**（**GZ_OL、YN_OL、MM、XJ 队列体置 CCMRAM**；CQ 已于 2026-12-01 回迁 SRAM，见上）。
 
 ### 新增协议步骤
 
@@ -989,11 +996,12 @@ RS485/RS232 按板级资源（Device 层）与通道生命周期（Application �
 
 ## IAP 协议 (`Application/Src/IAP/app_iap.c`)
 
-固件升级协议，**仅 UDP**（`CH_ID_UDP`，RJ45 共享 RB）。帧格式 `0x5A5A5A5A (4B) | seq (4B) | cmd (4B) | len (4B) | data | CRC32 (4B)`（`app_iap.h`），probe 首字节 `0x5A` 快拒。
+固件升级协议，**仅 UDP**（`CH_ID_UDP`，RJ45 共享 RB）。帧格式 `0x5A5A5A5A (4B) | seq (4B) | cmd (4B) | len (4B) | data | CRC32 (4B)`（`app_iap.h`），probe 首字节 `0x5A` 快拒。**CRC32 约定（上位机必循）**：三固件均用 STM32 硬件 CRC 单元（CRC-32/MPEG-2，poly 0x04C11DB7、init 0xFFFFFFFF、无反射无 XOR），硬件按 32 位写 **MSB-first 喂字节**——等效于对「每个 4 字节 word 字节反转后的字节流」做 MPEG-2；上位机/测试脚本必须按 `crc = mpeg2(pack('>I', w) for each word)` 计算，用普通字节序的帧会被三固件静默丢弃。
 
-- `iap_handle_task`：协议处理任务（栈 256×4=1KB，帧缓冲 static；原 2KB 偏大），循环 `osMessageQueueGet` → 帧解析 → 命令分派
+- `iap_handle_task`：协议处理任务（栈 256×4=1KB，帧缓冲 static；原 2KB 偏大），循环 `osMessageQueueGet` → 帧解析 → 命令分派。**cmd ≥ `IAP_CMD_COUNT` 越界帧静默丢弃**（IAP 无错误应答约定，与 Recovery `cmd.h` 同口径）
 - `IAP_QUEUE_DEPTH=2`，静态 SRAM 队列（不占 ucHeap）
-- 命令表 `g_iap_cmd_table[]`（`app_iap_cmd.c`）：0x00 Test / 0x01 上报 IP 配置 / 0x02 强制修改 IP（写 Flash）/ 0x03 上报固件版本·大小·CRC32·升级状态（version 由主固件启动时经 `app_board_net_cfg_fw_version_update` 从 PROGRAM_CODE 落库 Sector1 `app_info.version`，见 doc/07 §13）/ 0x04 准备升级 / 0x05 发送升级包 / 0x06 进 Recovery（写 RTC 备份寄存器标志）/ 0x07 软复位
+- 命令表 `g_iap_cmd_table[]`（`app_iap_cmd.c`）：0x00 Test / 0x01 上报 IP 配置 / 0x02 强制修改 IP（写 Flash；**载荷 <4 word 拒绝并回结果码 1**）/ 0x03 上报固件版本·大小·CRC32·升级状态（version 由主固件启动时经 `app_board_net_cfg_fw_version_update` 从 PROGRAM_CODE 落库 Sector1 `app_info.version`，见 doc/07 §13）/ 0x04 准备升级 / 0x05 发送升级包（**04/05 主固件只应答空载荷，实际升级由 Recovery 执行——上位机先 0x06+0x07 进 Recovery 再升级**）/ 0x06 进 Recovery（写 RTC 备份寄存器标志）/ 0x07 软复位
+- **0x01/0x02 广播应答**：应答帧由 IAP 任务异步发出，通道 `src_ip` 可能已指向更新发送方，故发送前强制改写为 255.255.255.255 广播——**发后立即恢复原值**（2026-12-03 修复：原实现不恢复，src_ip 停在广播地址，同通道其他协议模块的后续应答被误发成广播）
 - **0x03 应答 version 字节序**：载荷 11 word（ReData[0]=size、[1]=crc32、[2..9]=version[32] ASCII、[10]=update_sta）；version 按**大端 word 构造**（对齐 0x01 IP 约定：`v[4i]<<24|v[4i+1]<<16|v[4i+2]<<8|v[4i+3]`），存储侧保持纯 ASCII，禁 memcpy 裸拷（否则上位机按 4 字节一组反转显示）。主固件与 Recovery `cmd.c` 同构。
 - `iap_probe_frame`：验证帧头 + 长度（≤256）+ CRC32，返回 READY/WAIT/FAKE
 
@@ -1001,9 +1009,19 @@ RS485/RS232 按板级资源（Device 层）与通道生命周期（Application �
 
 | # | 缺口 | 现状 |
 |---|------|------|
-| 1 | **4B02 应答帧结果码** | 协议文档当前版本无此定义；固件已按扩展实现：len 0→1，1 word 结果码（0=成功含同值跳过，1=擦写错误），借鉴 4B04 应答 0/1 先例。老上位机按「B402 无载荷」解析时会多读一个 word，混合部署需联调验证（详见 doc/07 §10） |
+| 1 | **4B02 应答帧结果码** | 协议文档当前版本无此定义；固件已按扩展实现：len 0→1，1 word 结果码（0=成功含同值跳过，1=擦写错误；2026-12-03 增：载荷 <4 word 视为非法、同样回 1），借鉴 4B04 应答 0/1 先例。老上位机按「B402 无载荷」解析时会多读一个 word，混合部署需联调验证（详见 doc/07 §10） |
 | 2 | **4B06「进 Recovery」应答后重启** | 协议要求应答后重启；主固件实现只写 RTC 备份寄存器标志（`FLAG_FORCE_UPDATE`）未复位，实际复位由后续流程触发——协议与实现出入 |
 | 3 | **4B04「准备升级」应答结果码** | 协议文档有 0/1 结果码先例；主固件实现应答无载荷（len=0），未按文档回结果码 |
+
+**Recovery 升级流程（0x04/0x05 实现在 `STM32F407-Recovery` 工程 `Drivers/BSP/Cmd/cmd.c`，2026-12-03 修复轮）**：
+
+- **接收路径**：`udp_receive_callback` 按 `p->tot_len` 整包拷贝入 RB（PBUF_POOL 默认 ~590B，升级帧 1044B 跨 pbuf 链——原只取 `p->len` 首段会截断，CRC 失败静默丢帧，升级包永远收不满）；超长/缓冲不足整包丢弃；**只对首字节 0x5A 的包更新应答目标**（10011 与 LDI 发现生态共享，现场上位机轮询的 0xFF 帧会劫持 `remote_port` 抢走应答）。
+- **0x04 准备升级**：载荷 <1 word 或 `fw_size` 超上限（640KB，`FIRMWARE_MAXLEN`）静默拒绝（不擦写）；通过则擦 Sector 6~10 相应扇区 + 写 `app_info.size`/`update_sta=updating`，应答 1 word 结果码。
+- **0x05 升级包**：逐帧写 Flash + bitmap 标记；`frame_cnt` 收满后扫描 bitmap 上报缺失帧表。**bitmap 尾扫描按 `(max_len+7)/8` 取整**（原 `max_len/8` 漏掉尾字节——末帧丢失永不上报）；**补传轮静默收尾**：首轮上报后 `frame_cnt` 清零，只补传缺失帧的上位机计数永远达不到 max_len——每收到一帧静默复查 bitmap，凑齐即算全片 CRC、置 `update_sta=updated` 并回空表（首轮期间 bitmap 不可能凑齐，不会产生多余上报；`updated` 态重复上报空表兜底应答丢失）。
+- **命令门禁**：cmd 表越界帧静默丢弃（`IAP_CMD_COUNT`）；0x02 载荷 <4 word 拒绝（空应答，计数 `g_recovery_cfg_reject` 供 J-Link 诊断）。
+- **擦写**：`EraseConfigInfo` 单次擦除（原重复擦两遍、首次结果被丢弃的死代码已清）。
+- **超时**：TIM2 250ms 节拍，1s 无帧间隙清 bitmap + `update_sta=failed`（上位机整包重发可自愈）。
+- **台架回归（2026-12-03）**：34 项用例全过（含两次完整 271KB/266 帧真实固件升级、挖洞+只补缺帧收尾、越界/空载荷负向用例、升级后 Bootloader 条件 D 跳回主固件）。
 | 4 | **LDI 0AH 失败码 01H** | 实现已使用（00H=成功、01H=失败：Sector 11 记录保存或 Sector1 同步任一步失败即 01H），协议文档需明确该语义（与 0BH / `ldi_status_rsp_t` 既有约定一致） |
 
 ## LDI 协议 (`app_ldi.c` + `app_ldi_cmd.c`)

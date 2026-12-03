@@ -14,7 +14,7 @@
 >   `app_cq_proto_parse.c`（JSON/二进制纯解析）、`app_cq_proto_cmd.c`（命令执行/位图/故障屏）；
 >   **上电画面不实现**（2026-08-21 撤销 `app_cq_proto_default.c`，使用系统默认显示「欢迎行驶\n高速公路」）；
 > - Makefile `PROTO ?= ALL` / `PROTO=CQ`（剔除 LDI 目录 + `-DPROTO_CHONGQING`）；
-> - 队列深度 3、payload 1044、msg 1052、静态体 3156B（**置 CCMRAM**，见 doc/06-04）；
+> - 队列深度 3、payload 1044、msg 1052、静态体 3156B（**SRAM**；2026-12-01 由 CCMRAM 回迁，任务栈转动态 ucHeap，见 doc/06-04 文末修订）；
 > - **端口语义（2026-08-21 方案 B 定稿：TCP/UDP 端口彻底分离）**：Sector1.net_cfg
 >   新增 `udp_port`（CQ UDP 业务口专有，setip 写入，默认 20103）；业务口
 >   `PROTO_CHONGQING` 构建读 `net_cfg.udp_port`（有效即用，无效/0 回退 20103）；
@@ -125,7 +125,7 @@ UDP 收包 (业务口 20103 / 搜索口 10011)
   → cq_proto_probe_frame
        ├─ '{' → 花括号深度定界 → READY (JSON 帧)
        └─ FF FF + 固定 12B 特征匹配 → READY (二进制帧)
-  → g_cq_queue（静态队列，置 CCMRAM）
+  → g_cq_queue（静态队列，SRAM）
   → cq_proto_handle_task
        ├─ JSON → cJSON_Parse（钩子=FreeRTOS 堆）→ "cmd" 查表 → g_cq_cmd_table[]
        └─ BIN  → cq_execute_cmd 内 _cq_exec_bin_reboot / _cq_exec_bin_search
@@ -434,7 +434,7 @@ EIDE defineList）。关闭时心跳不计数、不渲染（`s_cq_sync_counter` 
 | Q19. screen 命令 | **仅记录不生效**。裸机 `cmd_BoardSet` 写 Flash 切模组的语义不迁移（STD 模组适配在 dev_display_1_2xx 中实现） |
 | Q20. text1 行号限制 | **ln4 仅字号 ≤24，ln5~7 仅 ≤16**，超限跳过该行（执行层判定）；行超出屏高跳过 |
 | Q21. full 颜色=3 | 协议文档说"白色"，红绿双基色屏无法物理显示纯白，**映射红绿全亮即黄** |
-| Q22. 队列/内存（新增） | 深度 3 / payload 1044 / msg 1052 / 静态 3156B + 任务帧缓冲 1052B + JSON/文本缓冲 1045+1044B，**全部置 CCMRAM**（SRAM 全协议构建仅余 ~1.9KB；CPU 独占访问无 DMA，安全） |
+| Q22. 队列/内存（新增） | 深度 3 / payload 1044 / msg 1052 / 静态 3156B + 任务帧缓冲 1052B + JSON/文本缓冲 1045+1044B，**2026-12-01 起全部回迁 SRAM 静态（+6377B）**（原置 CCMRAM——3×4 屏 CCM 满后撤销例外）；处理/定时任务栈转动态 ucHeap（+2288B，创建点判空；CPU 独占访问无 DMA，安全） |
 | Q23. dev 构建 10011 二进制帧（2026-08-21 二次实态修正） | 全协议 dev 构建下 10011 口 12B 二进制帧**先经 LDI probe 探测**：CQ 12B 帧 len=00 00 00 02 且 CRC16-XMODEM 恰好通过 LDI 校验——**LDI probe 对 `data_len==2` 显式 FAKE 放行，CQ probe 认领该帧**（「LDI 先探测、FAKE 放行、CQ 收单」）。修复前 LDI 沿身份校验路径 SKIP 吞掉 CQ 搜索/重启帧（cfg_valid 下 data_len<18 → SKIP），CQ 12B 在 10011 无响应；原「CQ 帧 len 域全 0」表述与实态不符，已修订 app_cq_proto.c 头注释与 doc/05-01 §6 |
 | Q24. 业务端口 bug（新增，2026-08-21 修复） | dev 共存构建（LDI 编入）下 `_udp_cq_read_port()` 无条件读 Sector1 `net_cfg.port`，而 `ldi_ctx_init` 空/损坏扇区写回 LDI 出厂记录 port=9528 → CQ 业务口错绑 9528（UDP 20103 无响应、9528 反被 CQ 认领）。修复：`#ifdef PROTO_CHONGQING` 才读 Sector1（无效/0 回退 20103），`#else` 固定 20103；搜索应答 port 字段改报 `app_udp_cq_get_port()`。**2026-08-21 方案 B 二次修复（根除）**：Sector1.net_cfg 新增 `udp_port` 字段与 TCP 口彻底分离——CQ 构建改读 `udp_port`（setip 写入），`port` 恒为 TCP 业务口（LDI/IAP 生态）不再被 setip 污染。LDI 残留记录靠「擦 Sector1 出厂化」纪律清理（flash_all.sh 默认烧后即擦）。详见 B.11 |
 
@@ -445,7 +445,7 @@ EIDE defineList）。关闭时心跳不计数、不渲染（`s_cq_sync_counter` 
 1. **JSON 粘包/半包**：UDP 通常一包一帧，但仍按流式 probe 写（花括号深度扫描）。
 2. **花括号定界**：文本字段含 `}` 时同裸机脆弱；GBK 尾字节 0x5C（`\`）落入 JSON 字符串会被 cJSON 当转义符——已记录为已知限制。
 3. **亮度档位**：协议 0~15 vs 硬件 8 级，映射 `level/2+1`（上限 8）。
-4. **内存**：cJSON 树为 FreeRTOS 堆瞬时分配（钩子 pvPortMalloc/pvPortFree），帧长 ≤ 1044；队列/缓冲静态体置 CCMRAM（见 doc/06-04）。
+4. **内存**：cJSON 树为 FreeRTOS 堆瞬时分配（钩子 pvPortMalloc/pvPortFree），帧长 ≤ 1044；队列/缓冲静态体置 SRAM（2026-12-01 由 CCMRAM 回迁；任务栈动态 ucHeap，见 doc/06-04 文末修订）。
 5. **编码**：text1/voice1 的 t 字段为 GB2312 字节直通（FONT_ENC_GBK 渲染 / 语音板 GBK 直送），不转码。
 6. **TTS 串口波特率**：需与语音控制板硬件规格对齐。
 7. **text1 行号限制**：ln4 仅支持字号 ≤24，ln5~7 仅支持字号 ≤16；执行层判定超限跳过该行。

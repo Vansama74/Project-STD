@@ -53,6 +53,7 @@
 | UART DMA 瘦身 / 删 RS232_1 DMA | ✅（640 / 无 index1） |
 | 协议帧 queue 深度修订 | ✅（见 05；占 SRAM 静态） |
 | EIDE 大屏链接 | ✅ CCM ~58% |
+| CQ 回迁 SRAM（2026-12-01） | ✅ 缓冲静态 SRAM（+6377B）、任务栈动态 ucHeap（+2288B）；CCM 例外撤销，见 [04](04_current_memory_occupancy.md) 文末修订 |
 | 堆水位 / IAP 实机 | ☐ 待测 |
 
 ---

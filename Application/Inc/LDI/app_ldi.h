@@ -159,6 +159,7 @@ typedef struct {
 
     app_flash_ldi_cfg_info_t cfg; // RAM 镜像 — LDI 运行态配置（网络四项真源在 Sector1）
     bool cfg_valid;
+    bool cfg_pending; // 0AH 已落盘、尚未重启生效（1DH reserve2[0] 上报给工具）
 
     uint32_t last_cert_tick; // 上次发送 0EH 的 RTOS tick（3 秒间隔）
     uint32_t last_rpt_tick;  // 上次发送 0CH 的 RTOS tick（5 秒间隔）

@@ -20,6 +20,7 @@ PL_TASK_STATIC_STORAGE(ldi_timer, 256);
 #include "app_board_net_cfg.h"
 #include "app_tcp_client.h"
 #include "app_tcp_server.h"
+#include "main.h" /* RTC_BKP_DR13 / HAL_PWR_EnableBkUpAccess */
 #include "pl_net.h"
 #include "pl_rtc.h"
 
@@ -148,7 +149,25 @@ ldi_ctx_t g_ldi = {
 static bool _flash_cfg_sane(const app_flash_ldi_cfg_info_t *cfg)
 {
     return cfg->module_count <= LDI_DEV_TYPE_COUNT &&
-           cfg->module_count <= APP_FLASH_LDI_MAX_MODULES;
+           cfg->module_count <= APP_FLASH_LDI_MAX_MODULES &&
+           /* 网络四项也必须合法：旧记录/半写/旧工具错位帧可能带非法掩码；
+            * 不合法则按“无有效恢复记录”处理，走出厂默认，绝不回写坏网络。 */
+           app_board_net_cfg_net_valid(cfg->device_ip, cfg->netmask, cfg->gateway,
+                                       cfg->device_port);
+}
+
+/* ---- Bootloader 配置重建标志（RTC_BKP_DR13，VBAT 保持） ----
+ * Bootloader 在 Sector1 半写/空扇区重建默认记录时写入；主固件读后：
+ *  - Sector11/W25 记录有效 → 强制走恢复镜像分支，用现场网络覆盖 Sector1 默认值；
+ *  - 无有效备份 → 保留默认值并清标志。
+ * 值 = 0x43464700 | reason（1=半写/CRC 错，2=空扇区）。 */
+#define CFG_REBUILT_MAGIC 0x43464700U
+#define CFG_REBUILT_MASK  0xFFFFFF00U
+
+static void _clear_cfg_rebuilt_flag(void)
+{
+    HAL_PWR_EnableBkUpAccess();
+    RTC->BKP13R = 0U;
 }
 
 /** @brief 身份镜像自愈：镜像与 cfg 身份（lane/cert/host）不一致（含缺失/损坏）→
@@ -183,6 +202,8 @@ void ldi_ctx_init(ldi_ctx_t *self)
     app_flash_ldi_cfg_info_t flash_cfg = {0};
     bool flash_valid                   = false;
 
+    self->cfg_pending = false;
+
     if (app_ldi_int_cfg_load(&flash_cfg) && _flash_cfg_sane(&flash_cfg)) {
         flash_valid = true;
     }
@@ -199,6 +220,11 @@ void ldi_ctx_init(ldi_ctx_t *self)
             flash_valid = true;
         }
     }
+
+    /* ---- Bootloader 配置重建标志（RTC DR13）----
+     * Sector1 若是 Bootloader 重建的 .200/24/.1 出厂记录，不能当作网络真源：
+     * 强制走“恢复镜像”分支，用 Sector11/W25 的现场网络覆盖 Sector1，再应用。 */
+    bool cfg_rebuilt = ((RTC->BKP13R & CFG_REBUILT_MASK) == CFG_REBUILT_MAGIC);
 
     /* ---- 身份镜像读取（Sector1 偏移 0x100 的第二副本；magic+version+CRC 校验） ---- */
     app_board_id_mirror_t mir;
@@ -218,6 +244,12 @@ void ldi_ctx_init(ldi_ctx_t *self)
     bool net_valid = board_valid &&
         (board_cfg.ip[0] | board_cfg.ip[1] | board_cfg.ip[2] | board_cfg.ip[3]) != 0U &&
         board_cfg.port > 0U && board_cfg.port <= 65535U;
+
+    /* Bootloader 重建过 Sector1 且有有效双库镜像 → 忽略 Sector1 默认网络，
+     * 落到分支 2 用镜像恢复（否则分支 1 的镜像自愈会把好的备份覆盖成默认值）。 */
+    if (cfg_rebuilt && flash_valid) {
+        net_valid = false;
+    }
 
     if (net_valid) {
         /* ---- 分支 1：Sector1 有效（magic+CRC）且 net_cfg 合法 → 以 Sector1 为准 ----
@@ -290,6 +322,10 @@ void ldi_ctx_init(ldi_ctx_t *self)
         /* 网络应用（pl_net_set_ip / app_tcp_server_set_port）已移交
          * app_net_boot_apply 统一执行，此处仅装载 cfg 与自愈（doc/07 §12） */
         self->cfg_valid = true;
+        if (cfg_rebuilt) {
+            /* 无有效双库镜像可恢复：保留 Sector1 默认值，清标志避免后续误判 */
+            _clear_cfg_rebuilt_flag();
+        }
 
     } else if (flash_valid) {
         /* ---- 分支 2：Sector1 空/损坏/记录无效或 net_cfg 非法 + Sector 11 记录有效 →
@@ -333,9 +369,13 @@ void ldi_ctx_init(ldi_ctx_t *self)
         app_board_id_mirror_t m;
         app_board_net_cfg_id_mirror_pack(&m, self->cfg.lane_hex, self->cfg.cert,
                                          self->cfg.host_ip, self->cfg.host_port);
-        (void)app_board_net_cfg_update_ex(self->cfg.device_ip, self->cfg.netmask,
-                                          self->cfg.gateway, self->cfg.device_port,
-                                          udp_port, &m);
+        int32_t wr = app_board_net_cfg_update_ex(self->cfg.device_ip, self->cfg.netmask,
+                                                 self->cfg.gateway, self->cfg.device_port,
+                                                 udp_port, &m);
+        if (cfg_rebuilt && wr == 0) {
+            /* 现场网络已从双库镜像恢复并写回 Sector1：清 Bootloader 重建标志 */
+            _clear_cfg_rebuilt_flag();
+        }
 
     } else {
         /* ---- 分支 3：Sector1 与 Sector 11 记录皆空/无效 → 统一出厂默认 ----
@@ -365,6 +405,10 @@ void ldi_ctx_init(ldi_ctx_t *self)
             app_tcp_client_set_remote(self->cfg.host_ip, self->cfg.host_port);
             (void)app_ldi_int_cfg_save(&self->cfg);
         }
+        if (cfg_rebuilt) {
+            /* 双库与镜像皆不可用：没有可恢复的现场网络，保留默认值并清标志 */
+            _clear_cfg_rebuilt_flag();
+        }
     }
 }
 
@@ -373,13 +417,14 @@ void ldi_ctx_init(ldi_ctx_t *self)
  *
  * 用途：上电 ldi_ctx_init（sw_board_init 内）早于 app_net_boot_apply，二者对
  * 「设备 IP/配置端口」的取值可能不一致（混编口径下 ldi_ctx_init 取 pl_net 上电值、
- * app_net_boot 随后把 Sector1/netif 改成另一值）⇒ LDI 上报（0x12 搜索应答 / 0xD1
- * IP 采集应答）会与 IAP 0x01（直接读 Sector1）矛盾。故报告路径先经本函数懒同步
- * g_ldi.cfg 的网络字段，使 LDI 各上报路径与 IAP 0x01 同源（单一真源 = Sector1）。
+ * app_net_boot 随后把 Sector1/netif 改成另一值）⇒ 0xD1 IP 采集应答会与 IAP 0x01
+ * （直接读 Sector1）矛盾。故 0xD1 上报路径先经本函数懒同步 g_ldi.cfg 的网络字段，
+ * 使配置回读与 IAP 0x01 同源（单一真源 = Sector1）。**12H 搜索应答不再调用本函数**：
+ * 12H 报生效 netif（见 cmd_search），两者配合表达“当前可达地址”与“配置目标地址”。
  * 记录无效（magic/CRC 错或 IP 全 0 / port 0）时保持现值不动（沿用上电装载结果）。
  *
  * 语义：0AH / IAP 4B02 / GZ_OL 0x40 / YN_OL 0x47 写 Sector1 后、**重启前**本函数
- * 即让 LDI 上报新配置值——与 IAP 0x01「报配置值、重启生效」一致。见 doc/07 §16。
+ * 即让 0xD1 上报新配置值——与 IAP 0x01「报配置值、重启生效」一致。见 doc/07 §16。
  *
  * @return true = 已按 Sector1 刷新；false = 记录无效，保留现值
  */

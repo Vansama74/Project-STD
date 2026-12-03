@@ -167,6 +167,32 @@ static bool _mirror_preserve(app_board_id_mirror_t *out)
 }
 
 /**
+ * @brief 校验 net_cfg 四项：IP 非 0、端口 1~65535、掩码连续且非 0、网关非 0。
+ */
+bool app_board_net_cfg_net_valid(const uint8_t ip[4], const uint8_t mask[4],
+                                 const uint8_t gw[4], uint32_t port)
+{
+    if ((ip[0] | ip[1] | ip[2] | ip[3]) == 0U)
+        return false;
+    if (port == 0U || port > 65535U)
+        return false;
+
+    /* 掩码必须是从 MSB 起连续的 1（255.255.255.0/128/192/.../255）；
+     * ~m 必须是 2^k-1 形式：inv & (inv + 1) == 0。全 0 掩码单独拒绝。 */
+    uint32_t m = ((uint32_t)mask[0] << 24) | ((uint32_t)mask[1] << 16) |
+                 ((uint32_t)mask[2] << 8) | (uint32_t)mask[3];
+    if (m == 0U)
+        return false;
+    uint32_t inv = ~m;
+    if ((inv & (inv + 1U)) != 0U)
+        return false;
+
+    if ((gw[0] | gw[1] | gw[2] | gw[3]) == 0U)
+        return false;
+    return true;
+}
+
+/**
  * @brief 同步设备 IP/掩码/网关/TCP 口/UDP 口 到内部 Flash（读-改-net_cfg-写）
  *
  * 分支语义：
@@ -188,6 +214,11 @@ int32_t app_board_net_cfg_update_ex(const uint8_t ip[4], const uint8_t mask[4], 
                                     uint32_t port, uint32_t udp_port,
                                     const app_board_id_mirror_t *mirror)
 {
+    /* 统一防线：0AH / IAP 4B02 / 自愈回写共用本入口，非法掩码/网关/端口不落盘。
+     * 放在读写 Flash 之前，调用方（LDI/IAP）按返回值回 01H / 结果 1。 */
+    if (!app_board_net_cfg_net_valid(ip, mask, gw, port))
+        return -1;
+
     app_board_sys_info_t info;
     app_board_net_cfg_read(&info);
 

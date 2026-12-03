@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "cmsis_os.h"
+#include "lwip/priv/tcpip_priv.h" /* LOCK_TCPIP_CORE / UNLOCK_TCPIP_CORE */
 
 /* ================================================================
  *  链路状态监听器列表 — 上层注册，链路变化时遍历通知
@@ -103,6 +104,8 @@ static void ethernet_link_status_updated(struct netif *netif)
 
 static ip4_addr_t g_new_ip, g_new_mask, g_new_gw;
 
+volatile uint32_t g_net_apply_fail; /* tcpip_callback 投递失败累计（调试器可读） */
+
 static void apply_ip_config(void *ctx)
 {
     (void)ctx;
@@ -119,7 +122,11 @@ void pl_net_set_ip(const uint8_t ip[4], const uint8_t mask[4], const uint8_t gw[
     memcpy(NETMASK_ADDRESS, mask, 4);
     memcpy(GATEWAY_ADDRESS, gw, 4);
 
-    tcpip_callback(apply_ip_config, nullptr); /* 线程安全：投递到 TCP/IP 线程执行 */
+    /* 线程安全：投递到 TCP/IP 线程执行。返回值不可忽略——邮箱满/线程未就绪时
+     * 投递失败会让意图数组与 netif 脱节；记录次数，由 app_net_boot 上电校验兜底。 */
+    if (tcpip_callback(apply_ip_config, nullptr) != ERR_OK) {
+        g_net_apply_fail++;
+    }
 }
 
 void pl_net_get_ip(uint8_t ip[4], uint8_t mask[4], uint8_t gw[4])
@@ -127,4 +134,32 @@ void pl_net_get_ip(uint8_t ip[4], uint8_t mask[4], uint8_t gw[4])
     memcpy(ip, IP_ADDRESS, 4);
     memcpy(mask, NETMASK_ADDRESS, 4);
     memcpy(gw, GATEWAY_ADDRESS, 4);
+}
+
+void pl_net_get_effective_ip(uint8_t ip[4], uint8_t mask[4], uint8_t gw[4])
+{
+    /* netif 地址由 tcpip 线程改；跨任务读取必须持核锁，避免读到半个地址。
+     * lwipopts 未覆盖 LWIP_TCPIP_CORE_LOCKING（opt.h 默认 1）。 */
+    LOCK_TCPIP_CORE();
+    ip[0]   = ip4_addr1(&gnetif.ip_addr);
+    ip[1]   = ip4_addr2(&gnetif.ip_addr);
+    ip[2]   = ip4_addr3(&gnetif.ip_addr);
+    ip[3]   = ip4_addr4(&gnetif.ip_addr);
+    mask[0] = ip4_addr1(&gnetif.netmask);
+    mask[1] = ip4_addr2(&gnetif.netmask);
+    mask[2] = ip4_addr3(&gnetif.netmask);
+    mask[3] = ip4_addr4(&gnetif.netmask);
+    gw[0]   = ip4_addr1(&gnetif.gw);
+    gw[1]   = ip4_addr2(&gnetif.gw);
+    gw[2]   = ip4_addr3(&gnetif.gw);
+    gw[3]   = ip4_addr4(&gnetif.gw);
+    UNLOCK_TCPIP_CORE();
+}
+
+bool pl_net_ip_matches(const uint8_t ip[4], const uint8_t mask[4], const uint8_t gw[4])
+{
+    uint8_t e_ip[4], e_mask[4], e_gw[4];
+    pl_net_get_effective_ip(e_ip, e_mask, e_gw);
+    return memcmp(e_ip, ip, 4) == 0 && memcmp(e_mask, mask, 4) == 0 &&
+           memcmp(e_gw, gw, 4) == 0;
 }

@@ -111,6 +111,7 @@ typedef struct {
     proto_mask_t registered_mask;
     ring_buffer_t *proto_rb[PROTO_MAX_COUNT];
     proto_probe_fn_t proto_probe[PROTO_MAX_COUNT];
+    uint8_t proto_font_size[PROTO_MAX_COUNT]; /**< 字号声明：0 = 未指定 → 板级默认（共享协议描述符字段） */
     osMessageQueueId_t frame_queue[PROTO_MAX_COUNT];
     ring_buffer_t *buf_pool[RB_CNT_MAX];
     osMessageQueueId_t ch_queue;
@@ -125,6 +126,39 @@ extern osThreadId_t g_dispatch_task_handle;
 uint8_t proto_index(proto_mask_t mask);
 proto_mask_t app_proto_register(proto_probe_fn_t probe, ring_buffer_t *rb);
 void app_proto_set_frame_queue(proto_mask_t mask, osMessageQueueId_t queue);
+
+/* ---- 字号声明（共享协议描述符字段） ----
+ * 字号默认由板级层决定（APP_PROTO_FONT_SIZE_BOARD，沿用渲染层既有兜底口径）；
+ * 协议可声明自己的字号覆盖它，判定点唯一（app_proto_effective_font_size）：
+ *   - 声明值 0 / 未声明        → 板级默认；
+ *   - 声明值非 0 且本机支持    → 声明值；
+ *   - 声明值非 0 但本机不支持  → 板级默认（不改协议侧声明值）。
+ * 判定不做缓存/持久化：每次取值重新计算，回到默认画面即天然使用板级默认，
+ * 不存在「协议切换后字号残留」的粘滞状态。
+ * 未参与声明的协议（其余全部）渲染路径逐像素不变。
+ */
+
+/** 板级默认字号（像素）：协议未声明字号时的回落值。
+ *  沿用渲染层「未指定字号」的既有兜底口径（FONT_16，见 app_render.c _render_text）。 */
+#define APP_PROTO_FONT_SIZE_BOARD (16U)
+
+/**
+ * @brief 声明协议字号（协议 init 中调用一次；多通道各 mask 分别声明）。
+ * @param mask      协议掩码（app_proto_register 返回值）
+ * @param font_size 像素字号：0 = 未指定 → 板级默认；非 0 = 覆盖板级默认
+ * @note  只影响字号取值，不改分辨率/坐标/行高；未注册/越界 mask 静默忽略。
+ */
+void app_proto_declare_font_size(proto_mask_t mask, uint8_t font_size);
+
+/**
+ * @brief 取协议生效字号（「板级默认 / 协议声明」的唯一判定入口）。
+ * @param  mask 协议掩码
+ * @return 声明值可用 → 声明值；否则板级默认 APP_PROTO_FONT_SIZE_BOARD
+ * @note  「可用」= 非 0 且 app_render_font_size_supported() 判本机字库支持；
+ *        每次调用重新计算，不做「用完恢复」的临时保存。
+ */
+uint8_t app_proto_effective_font_size(proto_mask_t mask);
+
 void app_proto_bind_channel(proto_mask_t mask, channel_id_t ch_id);
 ring_buffer_t *app_proto_acquire_buf(uint8_t id, uint16_t size);
 void frame_dispatch_task(void *argument);

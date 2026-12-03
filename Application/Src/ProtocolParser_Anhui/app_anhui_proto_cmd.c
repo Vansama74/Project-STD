@@ -65,8 +65,10 @@ static void _anhui_exec_pixel(const anhui_point_t *p, display_color_t color)
  * @param  p  静态显示参数（X/Y + GBK 文本；x=data[0]、y=data[1] 均为直接像素
  *            坐标，见 doc/13 §1.2）。
  * @note   坐标直用：显示位置是 (0,16) 就从 (0,16) 开始渲染，固件不做行号换算。
- *         按 FONT_24 渲染，单行不换行、超宽截断（整字丢弃，非逐像素裁剪）；
- *         文本前不清行（文档未要求）。
+ *         字号取本协议声明值（现行 16 点阵；声明可用优先，否则板级默认——
+ *         判定唯一在 app_proto_effective_font_size，渲染调用点不写死字号），
+ *         渲染区高 h = 16（16 点阵单行行框）；
+ *         单行不换行、超宽截断（整字丢弃，非逐像素裁剪）；文本前不清行（文档未要求）。
  *         字形框越屏由 dev_display_draw_bitmap 按屏幕交集裁剪绘制可见部分。
  *         坐标上限以实际屏幕尺寸为准：起点越界整区域不可见不落屏，渲染宽度
  *         截断到屏宽（screen_rows - x）。
@@ -86,7 +88,7 @@ static void _anhui_exec_static_text(const anhui_static_text_t *p)
             .x    = p->x,
             .y    = p->y,
             .w    = (uint16_t)(d->screen_rows - p->x),
-            .h    = FONT_24,
+            .h    = FONT_16, /* 16 点阵单行行框 */
             .style = &(render_style_t){
                 .h_align   = ALIGN_LEFT_UP,
                 .v_align   = ALIGN_LEFT_UP,
@@ -95,7 +97,7 @@ static void _anhui_exec_static_text(const anhui_static_text_t *p)
             .color     = ANHUI_DEFAULT_COLOR,
             .text      = (const char *)p->text,
             .len       = p->text_len,
-            .font_size = FONT_24,
+            .font_size = (font_size_t)anhui_effective_font_size(), /* 声明可用优先，否则板级默认 */
             .font_type = FONT_ST,
             .text_enc  = FONT_ENC_GBK, /* 协议 ANSI = GBK，直通不转换 */
         });
@@ -114,8 +116,10 @@ static void _anhui_exec_static_text(const anhui_static_text_t *p)
  * （5A 01 86 04 00 00 00 00 00 A5）。文档未定义「运动模式」取值表与「停留」
  * 行为——mode 1~4 方向映射与循环滚动语义为工程约定，待联调校准（doc/13 §8）。
  *
- * 字号口径：动态显示用 24 点阵——四行行首 Y = 00/18/30/48（row×24，协议文档
- * 00/10/20/30 为 16 点阵口径，24 点阵行距为按字号推导的假设，待联调确认，doc/13 §8）。
+ * 字号与布局口径：字号取本协议声明值（现行 16 点阵；声明可用优先，否则板级默认——
+ * 判定唯一在 app_proto_effective_font_size，渲染调用点不写死字号）。
+ * **行框/行距 = 字号**：Y = row×16、h = 16（16 点阵布局），四行行首
+ * 00/10/20/30（像素 0/16/32/48），与协议文档第 8 节的 16 点阵行首口径一致。
  *
  *   - 运动模式 → 方向映射（01=从右往左、02=从左往右、03=从下往上、04=从上往下；
  *     枚举值对齐模式字节，零转换）：
@@ -124,8 +128,8 @@ static void _anhui_exec_static_text(const anhui_static_text_t *p)
  *     像素停在当前位置静态显示、不清除；
  *   - 循环滚动：文本持续滚动，收到停止帧才停；stay_ms（×100ms）解析保存、v1 忽略
  *     （见 doc/13 §8）；
- *   - 行区域：Y = row×24（行首 00/18/30/48，假设待联调）、x=0、w=实际屏宽
- *     （dev_display_get()->screen_rows）、h=24（FONT_24），app_scroll 内部钳位；
+ *   - 行区域：Y = row×16（行首 00/10/20/30）、x=0、w=实际屏宽
+ *     （dev_display_get()->screen_rows）、h=16，app_scroll 内部钳位；
  *   - 速度 speed×2ms → step_ms（最小 2ms）；文本 64B 截断（app_scroll 槽位上限）。
  */
 static void _anhui_exec_scroll(const anhui_scroll_t *p)
@@ -161,13 +165,15 @@ static void _anhui_exec_scroll(const anhui_scroll_t *p)
     if (!d)
         return;
 
-    /* 行区域：Y = row×24（24 点阵行首 00/18/30/48），x=0，w=屏宽，h=24 */
+    /* 行区域：Y = row×16（16 点阵行首 00/10/20/30），x=0，w=屏宽，h=16；
+     * 字号取协议声明（现行 16 点阵），行框/行距与字号一致 */
     app_scroll_start((uint8_t)p->row,
-                     0, (uint16_t)(p->row * 24U),
-                     d->screen_rows, 24U,
+                     0, (uint16_t)(p->row * 16U),
+                     d->screen_rows, 16U,
                      p->text, p->text_len,
                      dir, ANHUI_DEFAULT_COLOR,
-                     FONT_24, FONT_ST,
+                     (font_size_t)anhui_effective_font_size(), /* 声明可用优先，否则板级默认 */
+                     FONT_ST,
                      (uint16_t)p->speed * 2U, p->stay_ms);
 }
 

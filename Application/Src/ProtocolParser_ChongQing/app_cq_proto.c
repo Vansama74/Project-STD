@@ -31,13 +31,7 @@
 #include "FreeRTOS.h"
 #include "task.h" /* taskENTER_CRITICAL/taskEXIT_CRITICAL */
 #include "cJSON.h"
-#include "pl_task_static.h"
-
-/* ---- 任务静态存储（栈 + TCB 落 CCMRAM，见 pl_task_static.h）----
- * cq_handle_task / cq_timer_task：启动期各创建一次、永不退出。
- * 两者共从 ucHeap 移出 2×1144B，CCM 占 2×1124B。 */
-PL_TASK_STATIC_STORAGE(cq_handle, 256);
-PL_TASK_STATIC_STORAGE(cq_timer, 256);
+#include "pl_task_guard.h"
 #include "initcall.h"
 #include "app_default_display.h"
 #include "app_factory_test.h"
@@ -62,13 +56,12 @@ static proto_mask_t s_cq_mask_udp;    /* CH_ID_UDP   搜索口 10011 */
 static osMessageQueueId_t s_cq_queue;
 
 /* ---- 静态队列：payload 1044 ≤ RB_SIZE_RJ45(1536) ----
- * 队列体与任务帧缓冲置于 CCMRAM（CPU 独占访问、无 DMA，osMessageQueue 静态内存
- * 仅经 CPU memcpy 读写，安全）：SRAM 全协议构建仅余 ~1.9KB，CQ 队列 3236B 无法
- * 入 SRAM（doc/06-04 记账注明该例外）。 */
+ * 队列体落 SRAM .bss（CPU 独占访问、无 DMA；2026-12-01 CCM 被 3×4 显存
+ * 占满后整体回迁 SRAM，见 doc/06-04）。 */
 /* 契约：payload 上限须 ≤ RJ45 RB 容量（越限被 RB 截断，静默收错帧），
  * 详见 doc/08_协议模块接入规则/01_通用规则与模块骨架.md §4。 */
-static StaticQueue_t s_cq_queue_cb __attribute__((section(".ccmram")));
-static uint8_t s_cq_queue_buf[CQ_QUEUE_DEPTH * CQ_MSG_SIZE] __attribute__((section(".ccmram")));
+static StaticQueue_t s_cq_queue_cb;
+static uint8_t s_cq_queue_buf[CQ_QUEUE_DEPTH * CQ_MSG_SIZE];
 static const osMessageQueueAttr_t s_cq_queue_attr = {
     .name    = "cq_queue",
     .cb_mem  = &s_cq_queue_cb,
@@ -122,19 +115,21 @@ void cq_proto_init(void)
     if (s_cq_mask_udp != 0)
         app_proto_set_frame_queue(s_cq_mask_udp, s_cq_queue);
 
-    /* 第 5 步：处理任务 + 1s 定时任务 */
+    /* 第 5 步：处理任务 + 1s 定时任务（2026-12-01 起从 CCM 静态栈回退动态分配：
+     * CCM 被 3×4 显存占满；两任务启动期各创建一次、永不退出，
+     * 创建点判空防堆耗尽静默失效） */
     static const osThreadAttr_t s_cq_handle_attr = {
         .name       = "cq_handle_task",
         .priority   = osPriorityNormal,
-        PL_TASK_STATIC_ATTR(cq_handle, 256),
+        .stack_size = 256 * 4,
     };
     static const osThreadAttr_t s_cq_timer_attr = {
         .name       = "cq_timer_task",
         .priority   = osPriorityNormal,
-        PL_TASK_STATIC_ATTR(cq_timer, 256),
+        .stack_size = 256 * 4,
     };
-    osThreadNew(cq_proto_handle_task, NULL, &s_cq_handle_attr);
-    osThreadNew(cq_proto_timer_task, NULL, &s_cq_timer_attr);
+    pl_task_create_checked(osThreadNew(cq_proto_handle_task, NULL, &s_cq_handle_attr), "cq_handle_task");
+    pl_task_create_checked(osThreadNew(cq_proto_timer_task, NULL, &s_cq_timer_attr), "cq_timer_task");
 }
 sw_app_initcall(cq_proto_init);
 
@@ -235,8 +230,8 @@ static proto_probe_sta_t cq_probe_frame(const channel_t *ch, const ring_buffer_t
 void cq_proto_handle_task(void *argument)
 {
     (void)argument;
-    /* 帧接收缓冲置 CCMRAM（CPU 独占访问，无 DMA） */
-    static uint8_t msg_buf[CQ_MSG_SIZE] __attribute__((section(".ccmram")));
+    /* 帧接收缓冲（SRAM .bss；CPU 独占访问，无 DMA） */
+    static uint8_t msg_buf[CQ_MSG_SIZE];
     frame_msg_t *msg = (frame_msg_t *)msg_buf;
 
     for (;;) {

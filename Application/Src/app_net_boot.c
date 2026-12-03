@@ -27,10 +27,31 @@
  */
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "app_board_net_cfg.h"
 #include "app_tcp_server.h"
+#include "cmsis_os.h"
 #include "pl_net.h"
+
+/**
+ * @brief 投递 netif 配置并校验生效
+ *
+ * pl_net_set_ip 通过 tcpip_callback 异步实施；上电阶段 tcpip 线程刚起来，
+ * 投递失败/延迟都会让 netif 停在 netif_add 默认值，而 12H 已经按 Sector1
+ * 上报——这是“配置记录 ≠ 生效值”的另一条来源。这里最多等 200ms，未生效再投一次。
+ */
+static void apply_and_verify(const uint8_t ip[4], const uint8_t mask[4], const uint8_t gw[4])
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        pl_net_set_ip(ip, mask, gw);
+        for (int i = 0; i < 20; i++) {
+            if (pl_net_ip_matches(ip, mask, gw))
+                return;
+            osDelay(5);
+        }
+    }
+}
 
 void app_net_boot_apply(void)
 {
@@ -59,7 +80,7 @@ void app_net_boot_apply(void)
         const uint32_t d_port     = 9528;  /* TCP 业务口默认（两口径统一） */
         const uint32_t d_udp_port = 20103; /* CQ UDP 业务口默认 */
         (void)app_board_net_cfg_update(d_ip, d_mask, d_gw, d_port, d_udp_port);
-        pl_net_set_ip(d_ip, d_mask, d_gw);
+        apply_and_verify(d_ip, d_mask, d_gw);
         app_tcp_server_set_port((uint16_t)d_port);
         return;
     }
@@ -67,6 +88,6 @@ void app_net_boot_apply(void)
     /* Sector1 有效：应用 netif + TCP Server 口（TCP 口恒与 LDI 12H / IAP 0x01
      * 上报的 net_cfg.port 一致；CQ UDP 业务口由 _udp_cq_read_port 读 cfg.udp_port，
      * 与本处无涉） */
-    pl_net_set_ip(cfg.ip, cfg.mask, cfg.gw);
+    apply_and_verify(cfg.ip, cfg.mask, cfg.gw);
     app_tcp_server_set_port((uint16_t)cfg.port);
 }

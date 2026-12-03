@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -106,6 +107,16 @@ void app_board_net_cfg_read(app_board_sys_info_t *out);
  * @return 0 成功且 out 已填充；-1 记录无效（magic 不匹配或 CRC 错）
  */
 int32_t app_board_net_cfg_get(app_board_net_cfg_t *out);
+
+/**
+ * @brief 校验 net_cfg 四项：IP 非 0、端口 1~65535、掩码连续且非 0、网关非 0。
+ *
+ * 0AH/IAP/自愈落盘前的统一防线：旧版工具 0AH 帧 2 字节错位会给出移位掩码
+ * （如 114.1.255.255），空字段会给出 0.0.0.0；非连续/全 0 掩码一律拒绝。
+ * @return true = 合法
+ */
+bool app_board_net_cfg_net_valid(const uint8_t ip[4], const uint8_t mask[4],
+                                 const uint8_t gw[4], uint32_t port);
 
 /**
  * @brief 同步设备 IP/掩码/网关/TCP 口/UDP 口 到内部 Flash（LDI 0AH / IAP 4B02 / CQ setip 时调用）

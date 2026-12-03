@@ -479,10 +479,15 @@ void cmd_set_ip(channel_t *ch, void *data)
 
     cmd_set_ip_t *info = data;
 
-    memcpy(g_ldi.cfg.device_ip, info->net.device_ip, sizeof(g_ldi.cfg.device_ip));
-    g_ldi.cfg.device_port = ((uint16_t)info->net.device_port[0] << 8) | info->net.device_port[1];
-    memcpy(g_ldi.cfg.netmask, info->net.netmask, sizeof(g_ldi.cfg.netmask));
-    memcpy(g_ldi.cfg.gateway, info->net.gateway, sizeof(g_ldi.cfg.gateway));
+    /* 先构造新配置（不直接改 g_ldi.cfg）：host/身份守卫沿用现值，网络四项先校验；
+     * 两次落盘都成功后才提交 RAM/上报——旧实现先改 RAM 再落盘，保存失败会出现
+     * “12H/1DH 报新值、Sector1/netif 还是旧值”。 */
+    app_flash_ldi_cfg_info_t new_cfg = g_ldi.cfg;
+
+    memcpy(new_cfg.device_ip, info->net.device_ip, sizeof(new_cfg.device_ip));
+    new_cfg.device_port = ((uint16_t)info->net.device_port[0] << 8) | info->net.device_port[1];
+    memcpy(new_cfg.netmask, info->net.netmask, sizeof(new_cfg.netmask));
+    memcpy(new_cfg.gateway, info->net.gateway, sizeof(new_cfg.gateway));
 
     /* host 零值守卫：平台巡检/重配类 0AH 不带 host 两栏是常态。host 只在 Sector 11
      * 记录单副本（Sector1 不存、无出厂默认），无条件覆盖会把 host 落盘成 0.0.0.0
@@ -490,10 +495,10 @@ void cmd_set_ip(channel_t *ch, void *data)
      * 与下方 lane/cert 守卫同款语义：全 0 = 本次不下发该字段。 */
     const uint8_t zero_host[4] = {0};
     if (memcmp(info->net.host_ip, zero_host, sizeof(zero_host)) != 0)
-        memcpy(g_ldi.cfg.host_ip, info->net.host_ip, sizeof(g_ldi.cfg.host_ip));
+        memcpy(new_cfg.host_ip, info->net.host_ip, sizeof(new_cfg.host_ip));
     uint16_t host_port = ((uint16_t)info->net.host_port[0] << 8) | info->net.host_port[1];
     if (host_port != 0)
-        g_ldi.cfg.host_port = host_port;
+        new_cfg.host_port = host_port;
 
     /* 0AH 身份零值守卫（成对判定）：平台巡检/重配类 0AH 帧头常不填身份字段，
      * 无条件覆盖会把已配置的 lane/cert 抹零并落盘，设备对平台失联。lane 与
@@ -503,27 +508,44 @@ void cmd_set_ip(channel_t *ch, void *data)
     bool lane_absent = (memcmp(info->head.lane_code, zero_lane, sizeof(zero_lane)) == 0);
     bool cert_absent = (memcmp(info->head.cert_info, zero_cert, sizeof(zero_cert)) == 0);
     if (!lane_absent && !cert_absent) {
-        memcpy(g_ldi.cfg.lane_hex, info->head.lane_code, sizeof(g_ldi.cfg.lane_hex));
-        memcpy(g_ldi.cfg.cert, info->head.cert_info, sizeof(g_ldi.cfg.cert));
+        memcpy(new_cfg.lane_hex, info->head.lane_code, sizeof(new_cfg.lane_hex));
+        memcpy(new_cfg.cert, info->head.cert_info, sizeof(new_cfg.cert));
     }
-    g_ldi.cfg_valid = true;
+
+    /* 网络四项校验：IP 非 0、端口 1~65535、掩码连续且非 0、网关非 0。
+     * 非法（空字段/旧工具错位帧/移位掩码）直接回 01H，不落盘、不改 RAM。 */
+    if (!app_board_net_cfg_net_valid(new_cfg.device_ip, new_cfg.netmask, new_cfg.gateway,
+                                     new_cfg.device_port)) {
+        _ldi_error_rsp(ch, LDI_CMD_SET_IP_RSP);
+        return;
+    }
 
     /* 两步持久化：先双库记录（LDI 完整配置），再板级网络配置 + 身份镜像（Sector1，
-     * 一次整扇区擦写）。任一失败即如实应答失败，不再静默回 00H。
-     * 0AH 写 TCP 业务口（device_port），udp_port 保留现值（get 失败用出厂默认 20103）。
-     * 镜像取 0AH 守卫后的 g_ldi.cfg 有效身份值（0AH 未带身份时 = 既有值，
-     * update_ex 同值跳过不擦写，doc/07 §18.3）。 */
-    int32_t rec_ret = app_ldi_int_cfg_save(&g_ldi.cfg);
+     * 一次整扇区擦写）。任一失败即如实应答失败并保持旧配置。
+     * 0AH 写 TCP 业务口（device_port），udp_port 保留现值（get 失败用出厂默认 20103）。 */
+    int32_t rec_ret = app_ldi_int_cfg_save(&new_cfg);
     app_board_net_cfg_t cur_cfg;
     uint32_t udp_port = (app_board_net_cfg_get(&cur_cfg) == 0) ? cur_cfg.udp_port : 20103U;
     app_board_id_mirror_t mir;
-    app_board_net_cfg_id_mirror_pack(&mir, g_ldi.cfg.lane_hex, g_ldi.cfg.cert,
-                                     g_ldi.cfg.host_ip, g_ldi.cfg.host_port);
-    int32_t board_ret = app_board_net_cfg_update_ex(g_ldi.cfg.device_ip, g_ldi.cfg.netmask,
-                                                    g_ldi.cfg.gateway, g_ldi.cfg.device_port,
+    app_board_net_cfg_id_mirror_pack(&mir, new_cfg.lane_hex, new_cfg.cert,
+                                     new_cfg.host_ip, new_cfg.host_port);
+    int32_t board_ret = app_board_net_cfg_update_ex(new_cfg.device_ip, new_cfg.netmask,
+                                                    new_cfg.gateway, new_cfg.device_port,
                                                     udp_port, &mir);
 
-    ldi_status_rsp_t rsp = {.status = (rec_ret < 0 || board_ret < 0) ? 0x01 : 0x00};
+    ldi_status_rsp_t rsp;
+    if (rec_ret < 0 || board_ret < 0) {
+        rsp.status = 0x01;
+    } else {
+        g_ldi.cfg         = new_cfg;
+        g_ldi.cfg_valid   = true;
+        /* 待重启判据：新配置与 netif 生效值不一致（端口用当前 TCP Server 口）。
+         * 一致时无需重启，也不置 pending。 */
+        g_ldi.cfg_pending = !pl_net_ip_matches(new_cfg.device_ip, new_cfg.netmask,
+                                               new_cfg.gateway) ||
+                            (new_cfg.device_port != app_tcp_server_get_port());
+        rsp.status = 0x00;
+    }
     ldi_build_rsp_head(&rsp.head, LDI_CMD_SET_IP_RSP);
     LDI_RESPOND(ch, LDI_CMD_SET_IP_RSP, g_ldi.rsp_seq, rsp);
 }
@@ -653,7 +675,10 @@ static void cmd_reboot(channel_t *ch, void *data)
  * 处理 1DH 设备 IP 信息采集请求
  *
  * 上位机→设备, DATA 域仅含通用头部, 无额外字段.
- * 设备收到后应回复当前设备的网络配置 (D1H).
+ * 设备收到后应回复当前设备的**配置记录**网络参数 (D1H)：
+ *  - IP/端口/掩码/网关 = Sector1 net_cfg（配置目标，与 IAP 0x01 同源）；
+ *  - reserve2[0] = 配置待重启标志（0=已生效，1=0AH 已落盘但 netif 尚未应用）。
+ * 与 12H（生效值）配合：工具按 12H 连当前地址，按 1DH 读/校验目标配置。
  */
 static void cmd_rep_ip(channel_t *ch, void *data)
 {
@@ -677,6 +702,9 @@ static void cmd_rep_ip(channel_t *ch, void *data)
     memcpy(net->host_ip, g_ldi.cfg.host_ip, sizeof(net->host_ip));
     net->host_port[0] = (uint8_t)(g_ldi.cfg.host_port >> 8);
     net->host_port[1] = (uint8_t)(g_ldi.cfg.host_port);
+    /* 厂商扩展：reserve2[0] = 配置待重启（0AH 已落盘、netif 尚未应用） */
+    net->reserve2[0] = g_ldi.cfg_pending ? 1U : 0U;
+    net->reserve2[1] = 0U;
 
     LDI_RESPOND_EX(ch, LDI_CMD_GET_IP_RSP, g_ldi.rsp_seq, *rsp, sizeof(ldi_network_info_t));
 }
@@ -1198,8 +1226,10 @@ static void cmd_rep_func(channel_t *ch, void *data)
  * 广播为主（搜索应答面向广播工具，广播复用常驻通道 conn 不占
  * netconn 池，是可靠路径），回源单播仅容错、失败静默——回源依赖通道级
  * src 快照，多协议交错（10011 同口承载 LDI/IAP/CQ）下可能发错目标。
- * 不承担业务控制；网络参数取自 g_ldi.cfg —— 报告前先由 ldi_sync_net_from_board_cfg()
- * 按 Sector1 net_cfg（单一真源，与 IAP 0x01 同源）刷新；记录无效时回退 pl_net 当前值。
+ *
+ * **12H 报当前生效的 netif/TCP Server 值**（搜索/连接工具按它连），不是 Sector1
+ * 配置记录；配置记录由 1DH 报告。这样 0AH“重启生效”窗口内 12H 报旧地址（仍可连），
+ * 1DH 报新配置 + pending 位，工具可明确提示“待重启”。记录无效/极早期才回退配置值。
  */
 static void cmd_search(channel_t *ch, void *data)
 {
@@ -1211,23 +1241,26 @@ static void cmd_search(channel_t *ch, void *data)
     };
 
     uint8_t ip[4] = {0}, mask[4] = {0}, gw[4] = {0};
-    /* 网络字段以 Sector1 为单一真源刷新（与 IAP 0x01 同源，见 doc/07 §16）：
-     * 上电 ldi_ctx_init 早于 app_net_boot_apply，混编口径下两者取值可能不同。 */
-    (void)ldi_sync_net_from_board_cfg();
-    if (g_ldi.cfg_valid) {
-        memcpy(ip, g_ldi.cfg.device_ip, 4);
-        memcpy(mask, g_ldi.cfg.netmask, 4);
-        memcpy(gw, g_ldi.cfg.gateway, 4);
-    } else {
-        pl_net_get_ip(ip, mask, gw);
+    pl_net_get_effective_ip(ip, mask, gw);
+    if ((ip[0] | ip[1] | ip[2] | ip[3]) == 0U) {
+        /* netif 尚未配置（极早期）：回退配置记录，避免报 0.0.0.0 */
+        (void)ldi_sync_net_from_board_cfg();
+        if (g_ldi.cfg_valid) {
+            memcpy(ip, g_ldi.cfg.device_ip, 4);
+            memcpy(mask, g_ldi.cfg.netmask, 4);
+            memcpy(gw, g_ldi.cfg.gateway, 4);
+        } else {
+            pl_net_get_ip(ip, mask, gw);
+        }
     }
 
     memcpy(rsp.ip, ip, sizeof(rsp.ip));
     /* 12H 应答 Port 字段语义 = 设备「配置功能端口」（TCP 业务端口，出厂默认 9528，
-     * 协议文档 doc/02 附件2），非 UDP 发现口 10011。取 g_ldi.cfg 的 device_port，
-     * 未配置时回退出厂默认 9528——误用发现口会让上位机把 10011 当配置端口写回，
-     * 污染配置后 TCP Server 错误改监听 10011。 */
-    uint16_t port = g_ldi.cfg_valid ? g_ldi.cfg.device_port : LDI_DEFAULT_CONFIG_PORT;
+     * 协议文档 doc/02 附件2），非 UDP 发现口 10011。这里报**当前生效**的 TCP Server
+     * 口（重启前仍是旧口）；配置目标口由 1DH 报。 */
+    uint16_t port = app_tcp_server_get_port();
+    if (port == 0U)
+        port = LDI_DEFAULT_CONFIG_PORT;
     rsp.port[0]   = (uint8_t)(port >> 8);
     rsp.port[1]   = (uint8_t)port;
     memcpy(rsp.gateway, gw, sizeof(rsp.gateway));

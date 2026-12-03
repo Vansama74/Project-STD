@@ -131,6 +131,15 @@ bool app_render_chip_select(font_chip_id_t id);
  *  @return 当前配置ID */
 font_chip_id_t app_render_chip_current(void);
 
+/** @brief 查询当前激活字库配置是否提供指定字号的完整字模（ASCII + GBK 宋体）
+ *
+ *  显示模块基类只有几何、不含字号能力；实际可取模的字号由板上字库配置的
+ *  区块表决定。本函数即「该字号在本机是否可用」的唯一判据，供共享协议描述符
+ *  的生效字号判定使用（app_proto_effective_font_size）。
+ *  @param  size 像素字号
+ *  @return true = 支持（ASCII 与 GBK 宋体条目齐备）；false = 不支持 */
+bool app_render_font_size_supported(font_size_t size);
+
 /* ---- 单字模裁剪绘制（动态滚动等逐像素渲染场景，app_scroll 消费） ---- */
 
 /** @brief 查询指定字号/编码下单字形像素宽度

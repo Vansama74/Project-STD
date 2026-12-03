@@ -36,9 +36,9 @@
         (_cq_item && cJSON_IsObject(_cq_item)) ? _cq_item : NULL;                     \
     })
 
-/* ---- 内部静态缓冲（单消费者任务，非重入；置 CCMRAM 省 SRAM，CPU 独占无 DMA）---- */
-static char s_cq_json_buf[CQ_PAYLOAD_MAX + 1U] __attribute__((section(".ccmram"))); /* NUL 结尾 JSON 拷贝 */
-static char s_cq_text_buf[CQ_PAYLOAD_MAX] __attribute__((section(".ccmram")));      /* 命令文本字段拷贝区 */
+/* ---- 内部静态缓冲（单消费者任务，非重入；SRAM .bss，CPU 独占无 DMA）---- */
+static char s_cq_json_buf[CQ_PAYLOAD_MAX + 1U]; /* NUL 结尾 JSON 拷贝 */
+static char s_cq_text_buf[CQ_PAYLOAD_MAX];      /* 命令文本字段拷贝区 */
 
 /* ---- 命令名 → 枚举 ---- */
 static const struct {

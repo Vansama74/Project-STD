@@ -394,6 +394,31 @@ font_chip_id_t app_render_chip_current(void)
     return FONT_CHIP_W25Q64;
 }
 
+/**
+ * @brief 查询当前激活字库配置是否提供指定字号的完整字模（ASCII + GBK 宋体）。
+ *
+ * 显示模块基类（dev_display_t）只描述几何，不含字号能力；字号是否可用由
+ * 板上字库配置的区块表决定（W25Q64：16/24/32；MX25L256：14/16/20/24/32）。
+ * 因此以「当前激活配置的区块表同时存在该字号的 ASCII 与 GBK 宋体条目」
+ * 为支持判据——这正是渲染取模路径的实际前提，不做额外假设。
+ */
+bool app_render_font_size_supported(font_size_t size)
+{
+    const flash_region_t *regions = (const flash_region_t *)s_active_config->regions;
+    bool ascii_ok = false;
+    bool gbk_ok   = false;
+
+    for (uint8_t i = 0; i < s_active_config->region_count; i++) {
+        if (regions[i].size != size || regions[i].type != FONT_ST)
+            continue;
+        if (regions[i].charset == FONT_ENC_ASCII)
+            ascii_ok = true;
+        else if (regions[i].charset == FONT_ENC_GBK)
+            gbk_ok = true;
+    }
+    return ascii_ok && gbk_ok;
+}
+
 /* ---- 单字模裁剪绘制（app_scroll 滚动渲染专用；不影响既有 RENDER_TEXT 路径） ---- */
 
 uint8_t app_render_glyph_width_px(font_size_t size, font_enc_t charset)
@@ -698,7 +723,7 @@ void app_render(const render_cfg_t *cfg)
  *  恢复阶段 fill(BLACK) + draw_bitmap(color) 重建 pixel_map。
  * ================================================================ */
 
-#define PERSIST_BUF_SIZE (sizeof(render_persist_t) + 4096) /* 容纳 64×64 像素位图 */
+#define PERSIST_BUF_SIZE (sizeof(render_persist_t) + 3072) /* 容纳 3×4 屏位图：128 行 × 24B/行 */
 
 void app_render_save(void)
 {

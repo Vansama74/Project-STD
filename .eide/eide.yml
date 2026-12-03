@@ -665,7 +665,6 @@ targets:
       - <virtual_root>/Application/protocol/rls
       - <virtual_root>/Application/app_factory_test_mm.c
       - <virtual_root>/Device/Display/dev_display_22_1665.c
-      - <virtual_root>/Device/Display/dev_display_1_260.c
       - <virtual_root>/Application/protocol/ProtocolParser_ShanDong
       - <virtual_root>/Application/protocol/ProtocolParser_Myanmar
       - <virtual_root>/Application/protocol/ProtocolParser_GuiZhou_Overload
@@ -676,10 +675,11 @@ targets:
       - <virtual_root>/Device/LaneLight/DryContact/dev_LaneLight_DryContact.c
       - <virtual_root>/Application/protocol/ProtocolParser_GuangXi
       - <virtual_root>/Application/protocol/ProtocolParser_QingHai
-      - <virtual_root>/Application/protocol/ProtocolParser_ChongQing
       - <virtual_root>/Device/LaneLight/dev_LaneLight_DryContact.c
-      - <virtual_root>/Device/Display/dev_display_1_969.c
       - <virtual_root>/Device/Display/dev_p5_64x32_.c
+      - <virtual_root>/Application/protocol/ProtocolParser_ChongQing
+      - <virtual_root>/Device/Display/dev_display_1_260.c
+      - <virtual_root>/Device/Display/dev_display_1_577.c
     settings:
       debugger: cortex-debug
     toolchain: GCC
