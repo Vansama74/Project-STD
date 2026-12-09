@@ -28,6 +28,8 @@ PL_TASK_STATIC_STORAGE(scan, 256);
  * LDI 全灭）。二值信号量的 osSemaphoreRelease 在 ISR 中
  * 走 xSemaphoreGiveFromISR，直接唤醒 scan_task，不经任何守护任务。 */
 static osSemaphoreId_t s_scan_sem;
+static osEventFlagsId_t s_sweep_evt; /* 帧边界事件：扫完最后一行后置位（动画节拍源） */
+#define SWEEP_EVT_BIT (1U << 0)
 static dev_display_t *s_active_display;
 static uint8_t *s_frame_front;
 static uint8_t *s_frame_back;
@@ -38,6 +40,10 @@ static volatile uint8_t s_frame_ready;
  * 仅在 osKernelLock 保护下访问；未消费前多次提交合并为包围盒。 */
 static uint16_t s_pending_rect_x, s_pending_rect_y, s_pending_rect_w, s_pending_rect_h;
 static bool s_pending_rect_valid;
+
+/* TIM4 PWM 相位步进（0..7）：每行锁存时随计数器一并清零，
+ * 保证每行显示窗口内的 OE 波形完全一致（否则行间亮度差会随纵向滚动显现为闪烁）。 */
+static uint8_t s_pwm_cnt;
 
 /* ---- 实例注册（由派生模组的 hw_dev_initcall 调用）---- */
 void dev_display_register(dev_display_t *dev) { s_active_display = dev; }
@@ -129,6 +135,7 @@ static void scan_task(void *arg)
 {
     dev_display_t *dev = (dev_display_t *)arg;
     static uint8_t scan_line;
+    pl_tim_handle_t tim4 = pl_tim_get_handle(PL_TIM4);
 
     pl_tim_start_it(pl_tim_get_handle(PL_TIM3));
     pl_tim_start_it(pl_tim_get_handle(PL_TIM4));
@@ -139,60 +146,83 @@ static void scan_task(void *arg)
     for (;;) {
         osSemaphoreAcquire(s_scan_sem, osWaitForever);
 
-        /* 帧提交 → 预计算（off critical path） */
-        osKernelLock();
-        bool frame_ready = s_frame_ready != 0U;
-        bool rect_valid  = false;
-        uint16_t rect_x = 0, rect_y = 0, rect_w = 0, rect_h = 0;
-        if (frame_ready) {
-            s_frame_front = (uint8_t *)s_pending_frame;
-            s_frame_back  = dev->hub75_buff;
-            /* ④a：把待消费脏矩形取出（锁内），随后经 dev 字段传给 prepare */
-            rect_valid       = s_pending_rect_valid;
-            rect_x           = s_pending_rect_x;
-            rect_y           = s_pending_rect_y;
-            rect_w           = s_pending_rect_w;
-            rect_h           = s_pending_rect_h;
-            s_pending_rect_valid = false;
-            s_frame_ready    = 0U;
-        }
-        osKernelUnlock();
-
-        if (frame_ready) {
-            dev->dirty = false;
-            /* prepare 签名不变，脏矩形经 dev 字段传递（仅 scan_task 写，
-             * prepare 在 scan_task 上下文读取，无并发）；返回后复位 */
-            dev->dirty_rect_valid = rect_valid;
-            dev->dirty_rect_x     = rect_x;
-            dev->dirty_rect_y     = rect_y;
-            dev->dirty_rect_w     = rect_w;
-            dev->dirty_rect_h     = rect_h;
-            if (dev->ops->prepare)
-                dev->ops->prepare(dev);
-            dev->dirty_rect_valid = false;
-        }
-
         /* 模组专用扫描输出 */
         dev->ops->scan(dev, scan_line);
 
-        /* OE/LAT 原子窗口（所有模组通用） */
+        /* OE/LAT 原子窗口（所有模组通用）。
+         * 锁存后复位 TIM4 计数器与 PWM 步进相位：每行显示窗口内的 OE 波形
+         * 完全一致，消除行间亮度差（纵向滚动时会显现为闪烁）。 */
         osKernelLock();
         pl_tim_irq_disable(TIM4_IRQn);
         pl_hub75_oe_set(true);
         if (dev->ops->set_row)
             dev->ops->set_row(scan_line);
         pl_hub75_latch_pulse();
+        pl_tim_reset_counter(tim4);
+        s_pwm_cnt = 0U;
         pl_tim_irq_enable(TIM4_IRQn);
         osKernelUnlock();
 
         scan_line = (scan_line + 1) % dev->scan_lines;
+
+        /* 一帧扫描结束 → 在下一帧行 0 到来前的空闲窗口消费并重排待显示帧。
+         * 不推迟行 0、不延长末行显示：若在行 0 之前重排，末行会额外点亮一个
+         * prepare 时长，滚动/高频刷新时表现为周期性亮度脉冲（闪烁）；半帧位置
+         * 重排则会让本次扫描前后半帧不同步（撕裂）。 */
+        if (scan_line == 0U) {
+            osKernelLock();
+            bool frame_ready = s_frame_ready != 0U;
+            bool rect_valid  = false;
+            uint16_t rect_x = 0, rect_y = 0, rect_w = 0, rect_h = 0;
+            if (frame_ready) {
+                s_frame_front = (uint8_t *)s_pending_frame;
+                s_frame_back  = dev->hub75_buff;
+                /* ④a：把待消费脏矩形取出（锁内），随后经 dev 字段传给 prepare */
+                rect_valid       = s_pending_rect_valid;
+                rect_x           = s_pending_rect_x;
+                rect_y           = s_pending_rect_y;
+                rect_w           = s_pending_rect_w;
+                rect_h           = s_pending_rect_h;
+                s_pending_rect_valid = false;
+                s_frame_ready    = 0U;
+            }
+            osKernelUnlock();
+
+            if (frame_ready) {
+                dev->dirty = false;
+                /* prepare 签名不变，脏矩形经 dev 字段传递（仅 scan_task 写，
+                 * prepare 在 scan_task 上下文读取，无并发）；返回后复位 */
+                dev->dirty_rect_valid = rect_valid;
+                dev->dirty_rect_x     = rect_x;
+                dev->dirty_rect_y     = rect_y;
+                dev->dirty_rect_w     = rect_w;
+                dev->dirty_rect_h     = rect_h;
+                if (dev->ops->prepare)
+                    dev->ops->prepare(dev);
+                dev->dirty_rect_valid = false;
+            }
+
+            /* 帧边界事件：帧重排完成后才置位，等待方在下一帧起点才开始改源 */
+            if (s_sweep_evt)
+                osEventFlagsSet(s_sweep_evt, SWEEP_EVT_BIT);
+        }
     }
+}
+
+bool dev_display_wait_sweep(uint32_t timeout_ms)
+{
+    if (s_sweep_evt == NULL)
+        return false;
+    uint32_t ticks = (timeout_ms == 0U) ? osWaitForever : timeout_ms;
+    uint32_t flags = osEventFlagsWait(s_sweep_evt, SWEEP_EVT_BIT, osFlagsWaitAny, ticks);
+    return (flags & SWEEP_EVT_BIT) != 0U;
 }
 
 /* ---- 软件初始化（创建事件 + 扫描任务）---- */
 void dev_display_start(void)
 {
     s_scan_sem = osSemaphoreNew(1, 0, NULL);
+    s_sweep_evt = osEventFlagsNew(NULL);
     if (s_scan_sem == NULL) {
         /* 信号量创建失败：scan_task 会在 osSemaphoreAcquire 上自旋并饿死
          * 低优先级任务（喂狗门控会兜底复位）。此处直接放弃显示扫描，
@@ -310,13 +340,12 @@ static void _on_tim3_period(void)
 static void _on_tim4_period(void)
 {
     dev_display_t *dev = dev_display_get();
-    static uint8_t pwm_cnt;
 
     /* 无显示驱动构建：TIM4 未被启动（dev_display_start 提前返回）本 ISR 不会触发；
      * 判空属纵深防御 —— 若将来有其它路径启动 TIM4，也不会解引用空指针。 */
     if (dev == nullptr)
         return;
 
-    pl_hub75_oe_set(pwm_cnt >= dev->light_level);
-    pwm_cnt = (pwm_cnt + 1) & 7;
+    pl_hub75_oe_set(s_pwm_cnt >= dev->light_level);
+    s_pwm_cnt = (s_pwm_cnt + 1) & 7;
 }

@@ -67,6 +67,10 @@ struct dev_display {
      * prepare 返回后由 scan_task 复位为 invalid。valid=false = 全量重排。 */
     uint16_t dirty_rect_x, dirty_rect_y, dirty_rect_w, dirty_rect_h;
     bool dirty_rect_valid;
+
+    /* 垂直滚动相位：prepare 时显示行 y 读逻辑行 (y+v_phase)%screen_cols。
+     * 仅整帧滚动模块写（volatile），模组 prepare 未实现映射时恒为 0 无影响。 */
+    volatile uint16_t v_phase;
 };
 
 /* ---- 通用 API ---- */
@@ -162,8 +166,21 @@ void dev_display_commit_frame(dev_display_t *dev);
  *  矩形钳位到屏幕；空矩形（w/h=0 或整体越界）不提交帧。 */
 void dev_display_commit_frame_rect(dev_display_t *dev, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 
+/** @brief 等待一次扫描帧结束（最后一行锁存、帧重排完成）
+ *
+ *  动画类模块（整帧滚动等）用它做节拍源：步进时刻锁定在面板帧边界上，
+ *  不受 RTOS 超时唤醒抖动影响。
+ *  @param timeout_ms  0 = 永久等待
+ *  @return true = 收到帧边界；false = 无显示驱动（无事件对象）/ 超时
+ */
+bool dev_display_wait_sweep(uint32_t timeout_ms);
+
 /** 硬件亮度上限：0=关闭，8=OE 100% 常亮（PWM 8 档，最亮） */
 #define DEV_DISPLAY_BRIGHTNESS_MAX 8U
+
+/** TIM3 行同步周期（µs）：与 Core/Src/tim.c 的 TIM3 配置保持一致。
+ * 改 TIM3 配置必须同步本值（滚动步进量化依赖一帧周期 = scan_lines × 本值）。 */
+#define DEV_DISPLAY_LINE_PERIOD_US 800U
 
 /** @brief 设置亮度 (0=最暗/关闭, 8=最亮)，PWM 粒度 1/8 */
 void dev_display_set_brightness(dev_display_t *dev, uint8_t level);

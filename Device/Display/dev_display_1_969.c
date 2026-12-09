@@ -12,12 +12,12 @@
 #include "initcall.h"
 
 /* ================================================================
- *  1-969 模组参数
+ *  1-969 模组参数·
  * ================================================================ */
 #define MODULE_CODE                "1000000969\n1000001031"
 
 #define _1_969_MODULE_ROWS         (3U)  /* 每行模块数 */
-#define _1_969_MODULE_COLS         (3U)  /* 每列模块数 */
+#define _1_969_MODULE_COLS         (4U)  /* 每列模块数 */
 #define _1_969_MODULE_PIXEL_ROW    (64U) /* 单模块每行的像素个数 */
 #define _1_969_MODULE_PIXEL_COL    (32U) /* 单模块每列的像素个数 */
 #define _1_969_CHANNELS_PER_MODULE (2U)  /* 每模块通道数（R1G1B1 + R2G2B2） */
@@ -134,10 +134,30 @@ static void _1_969_prepare(dev_display_t *dev)
     }
 
     for (uint16_t row = row_begin; row < row_end; row++) {
-        const uint8_t *src = pixel_map + (uint16_t)(row * screen_rows);
+        /* 垂直滚动相位映射：显示行 row 读逻辑行 (row+v_phase)%screen_cols。
+         * 整帧纵向滚动不搬显存，只改相位（内容向上平移 v_phase 行）。 */
+        uint16_t src_row = row + dev->v_phase;
+        if (src_row >= screen_cols)
+            src_row = (uint16_t)(src_row - screen_cols);
+        const uint8_t *src = pixel_map + (uint16_t)(src_row * screen_rows);
         uint8_t *dst = hub75_buff + _1_969_row_dst[row];
 
-        for (uint16_t col = 0; col < screen_rows; col++) {
+        /* 8 字节展开：整帧重排必须塞进一帧的行间空闲窗口（否则末行每帧多亮，
+         * 纵向滚动时呈现为固定亮带/顿挫）。展开后循环开销约为逐字节的 1/4。 */
+        uint16_t col = 0;
+        for (; (uint32_t)col + 8U <= screen_rows; col += 8U) {
+            dst[0]  = src[0];
+            dst[2]  = src[1];
+            dst[4]  = src[2];
+            dst[6]  = src[3];
+            dst[8]  = src[4];
+            dst[10] = src[5];
+            dst[12] = src[6];
+            dst[14] = src[7];
+            src += 8;
+            dst += 16;
+        }
+        for (; col < screen_rows; col++) {
             *dst = *src++;
             dst += 2U;
         }

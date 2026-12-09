@@ -29,6 +29,9 @@ void pl_tim_start_it(pl_tim_handle_t h);
 void pl_tim_irq_disable(uint8_t irq);
 void pl_tim_irq_enable(uint8_t irq);
 
+/** @brief 复位计数器（PWM 相位对齐用；调用方负责关闭对应中断） */
+void pl_tim_reset_counter(pl_tim_handle_t h);
+
 /** @brief TIM 周期回调函数类型 */
 typedef void (*pl_tim_period_cb_t)(void);
 

@@ -50,6 +50,11 @@ void pl_tim_irq_disable(uint8_t irq)
 void pl_tim_irq_enable(uint8_t irq)
 { NVIC_EnableIRQ(irq); }
 
+void pl_tim_reset_counter(pl_tim_handle_t h)
+{
+    if (h) __HAL_TIM_SET_COUNTER((TIM_HandleTypeDef *)h, 0);
+}
+
 /* ---- HAL 周期回调（分派到注册的模块回调）---- */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
