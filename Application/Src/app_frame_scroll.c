@@ -106,6 +106,57 @@ static bool s_lane_pin_active;
 static bool s_lane_pin_touched; /* 叠加层是否已被 tra1 更新过：已更新则 start 不再快照 */
 static uint16_t s_lane_x, s_lane_y;
 
+/* ---- 相位烘焙暂存（一行宽，覆盖各模组最大屏宽）---- */
+#define FRAME_SCROLL_ROW_MAX (256U)
+static uint8_t s_bake_row[FRAME_SCROLL_ROW_MAX];
+
+/* ---- 行区间倒序（相位烘焙用，就地旋转的标准三步倒序）---- */
+static void _rows_reverse(uint8_t *pm, uint16_t w, uint16_t from, uint16_t to)
+{
+    while (from < to) {
+        to--;
+        _copy_fwd(s_bake_row, &pm[(uint32_t)from * w], w);
+        _copy_fwd(&pm[(uint32_t)from * w], &pm[(uint32_t)to * w], w);
+        _copy_fwd(&pm[(uint32_t)to * w], s_bake_row, w);
+        from++;
+    }
+}
+
+/**
+ * @brief  滚动会话归一化：把残留纵向相位烤进显存，显示回到恒等映射。
+ * @note   停在哪算哪语义保持：烘焙后静止画面与冻结的滚动画面逐像素一致；
+ *         随后任何静态渲染（text1/full/tra1/LDI）都在干净坐标空间进行，
+ *         不会被上一会话的相位偏移错位（历史 bug：full 后 tra1 出现在第二行）。
+ *         调用方（stop/start）持 osKernelLock 防滚动任务中途步进。
+ */
+static void _scroll_normalize(dev_display_t *d)
+{
+    if (d == NULL)
+        return;
+
+    osKernelLock();
+
+    /* 相位烘焙：新[y] = 旧[(y+P)%H] = 行数组左旋 P（三步倒序实现） */
+    if (d->v_phase != 0U && d->screen_rows <= FRAME_SCROLL_ROW_MAX) {
+        const uint16_t p = d->v_phase;
+        const uint16_t h = d->screen_cols;
+        const uint16_t w = d->screen_rows;
+        _rows_reverse(d->pixel_map, w, 0, h);
+        _rows_reverse(d->pixel_map, w, 0, p);
+        _rows_reverse(d->pixel_map, w, p, h);
+    }
+    d->v_phase = 0U;
+
+    /* 叠加层写回显存：滚动中被 tra1 更新的通行灯回到静态画面 */
+    if (s_lane_pin_active && d->screen_rows >= LANE_PIN_SIZE && d->screen_cols >= LANE_PIN_SIZE) {
+        for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
+            _copy_fwd(&d->pixel_map[((uint32_t)s_lane_y + y) * d->screen_rows + s_lane_x],
+                      &s_lane_pin[y * LANE_PIN_SIZE], LANE_PIN_SIZE);
+    }
+
+    osKernelUnlock();
+}
+
 static void _step(void)
 {
     dev_display_t *d = dev_display_get();
@@ -211,8 +262,7 @@ bool app_frame_scroll_start(frame_scroll_dir_t dir, uint16_t speed_px_s)
 
     app_scroll_stop_all(); /* 契约⑤：与走字单向互斥 */
 
-    d->v_phase = 0U; /* 新滚动会话从零相位开始（上一会话可能残留相位偏移，
-                      * 否则新渲染内容会被旧相位错位显示） */
+    _scroll_normalize(d); /* 上一会话残留相位烤进显存，新内容渲染在干净坐标空间 */
 
     /* 通行灯叠加层：右下角 32×32（与 tra1 渲染位置一致）；屏小于 32 不启用。
      * 仅在从未被 tra1 更新过时做首次快照（否则滚动启动会覆盖掉 tra1 已写入的
@@ -265,7 +315,9 @@ void app_frame_scroll_stop(void)
     _lock();
     s_active = false;
     _unlock();
+
     dev_display_t *d = dev_display_get();
+    _scroll_normalize(d); /* 相位烘焙 + 叠加层写回，显示回到恒等映射 */
     if (d)
         d->ov_buf = NULL; /* 叠加层随滚动会话结束解除 */
     /* 在途单步可能多移 1px：停在哪算哪语义允许 */
