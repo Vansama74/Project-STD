@@ -103,6 +103,7 @@ static inline void _copy_bwd(uint8_t *dst, const uint8_t *src, uint32_t n)
 #define LANE_PIN_SIZE (32U)
 static uint8_t s_lane_pin[LANE_PIN_SIZE * LANE_PIN_SIZE];
 static bool s_lane_pin_active;
+static bool s_lane_pin_touched; /* 叠加层是否已被 tra1 更新过：已更新则 start 不再快照 */
 static uint16_t s_lane_x, s_lane_y;
 
 static void _step(void)
@@ -214,15 +215,18 @@ bool app_frame_scroll_start(frame_scroll_dir_t dir, uint16_t speed_px_s)
                       * 否则新渲染内容会被旧相位错位显示） */
 
     /* 通行灯叠加层：右下角 32×32（与 tra1 渲染位置一致）；屏小于 32 不启用。
-     * 启动时快照当前区域内容；prepare 在显示位置合成（不随滚动移动）。 */
+     * 仅在从未被 tra1 更新过时做首次快照（否则滚动启动会覆盖掉 tra1 已写入的
+     * 红叉/绿箭——文本行渲染会把显存该区域填黑，快照会把黑写进叠加层）。 */
     if (d->screen_rows >= LANE_PIN_SIZE && d->screen_cols >= LANE_PIN_SIZE) {
         s_lane_x = (uint16_t)(d->screen_rows - LANE_PIN_SIZE);
         s_lane_y = (uint16_t)(d->screen_cols - LANE_PIN_SIZE);
         s_lane_pin_active = true;
-        for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
-            _copy_fwd(&s_lane_pin[y * LANE_PIN_SIZE],
-                      &d->pixel_map[((uint32_t)s_lane_y + y) * d->screen_rows + s_lane_x],
-                      LANE_PIN_SIZE);
+        if (!s_lane_pin_touched) {
+            for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
+                _copy_fwd(&s_lane_pin[y * LANE_PIN_SIZE],
+                          &d->pixel_map[((uint32_t)s_lane_y + y) * d->screen_rows + s_lane_x],
+                          LANE_PIN_SIZE);
+        }
         d->ov_buf = s_lane_pin;
         d->ov_x   = s_lane_x;
         d->ov_y   = s_lane_y;
@@ -279,6 +283,7 @@ void app_frame_scroll_overlay_update(const uint8_t *px, uint16_t stride)
     _lock();
     for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
         _copy_fwd(&s_lane_pin[y * LANE_PIN_SIZE], &px[(uint32_t)y * stride], LANE_PIN_SIZE);
+    s_lane_pin_touched = true;
     _unlock();
 }
 
