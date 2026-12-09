@@ -22,7 +22,6 @@
 #include "dev_rs232.h"
 #include "pl_uart.h"
 #include "pl_task_guard.h"
-#include "pl_task_static.h"
 
 typedef struct {
   channel_t me;
@@ -44,14 +43,11 @@ static const osMessageQueueAttr_t s_rs232_0_rx_attr = {
     .mq_size = sizeof(s_rs232_0_rx_buf),
 };
 
-/* ---- RS232 task attr（静态存储：栈 + TCB 落 CCMRAM，见 pl_task_static.h）----
- * rs232_0_task：启动期创建一次、永不退出（仅 rx_queue 创建失败分支退出）。
- * 静态化后不再从 ucHeap 支出（省 1144B），CCM 占 1124B。 */
-PL_TASK_STATIC_STORAGE(rs232_0, 256);
+/* 任务栈动态分配：CCM 已被 1-260 大屏显存占满，详见 doc/06_SRAM内部分数据迁移/04_current_memory_occupancy.md */
 static const osThreadAttr_t s_rs232_0_attr = {
     .name = "rs232_0_task",
     .priority = osPriorityNormal,
-    PL_TASK_STATIC_ATTR(rs232_0, 256),
+    .stack_size = 256U * sizeof(uint32_t),
 };
 
 /* ---- RS232-0 实例（协议通道） ---- */

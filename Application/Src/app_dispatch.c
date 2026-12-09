@@ -15,7 +15,6 @@
 #include "initcall.h"
 #include "app_factory_test.h"
 #include "app_render.h" /* app_render_font_size_supported：生效字号判定的「本机支持」判据 */
-#include "pl_task_static.h"
 
 /* ---- WAIT 头阻塞预算（any_wait 强制重同步阈值）----
  * 帧头已匹配但数据未到齐、且头部前缀在预算内**无任何前进** → 判「残帧卡头」，
@@ -44,8 +43,7 @@
 #define DISPATCH_IDLE_POLL_MS 100U
 #endif
 
-/* 栈 + TCB 落 CCMRAM（启动期创建一次、永不退出；任务栈仅被 CPU 访问，不经 DMA） */
-PL_TASK_STATIC_STORAGE(frame_dispatch, 256);
+/* 任务栈动态分配：CCM 已被 1-260 大屏显存占满，详见 doc/06_SRAM内部分数据迁移/04_current_memory_occupancy.md */
 
 /* ---- g_ch_queue 静态分配 ---- */
 static StaticQueue_t s_ch_queue_cb;
@@ -291,7 +289,7 @@ void app_dispatch_init(void)
     const osThreadAttr_t frame_dispatch_task_attr = {
         .name       = "frame_dispatch_task",
         .priority   = osPriorityNormal,
-        PL_TASK_STATIC_ATTR(frame_dispatch, 256),
+        .stack_size = 256U * sizeof(uint32_t),
     };
     g_dispatch_task_handle = osThreadNew(frame_dispatch_task, nullptr, &frame_dispatch_task_attr);
 }

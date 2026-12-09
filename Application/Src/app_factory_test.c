@@ -23,12 +23,8 @@
 #include "stm32f4xx_hal.h"
 #include "app_boot.h"
 #include "pl_task_guard.h"
-#include "pl_task_static.h"
 
-/* ---- 任务静态存储（栈 + TCB 落 CCMRAM，见 pl_task_static.h）----
- * factory_monitor：启动期创建一次、永不退出（TEST 键流程不销毁任务）。
- * 静态化后不再占 ucHeap（省 1144B），CCM 占 1124B。 */
-PL_TASK_STATIC_STORAGE(factory_monitor, 256);
+/* 任务栈动态分配：CCM 已被 1-260 大屏显存占满，详见 doc/06_SRAM内部分数据迁移/04_current_memory_occupancy.md */
 
 #define AGING_TEXT   "重庆创迪科技发展有限公司设备老化测试"
 
@@ -334,7 +330,7 @@ static void _factory_test_init(void)
     const osThreadAttr_t attr = {
         .name       = "factory_monitor",
         .priority   = osPriorityHigh,
-        PL_TASK_STATIC_ATTR(factory_monitor, 256),
+        .stack_size = 256U * sizeof(uint32_t),
     };
     g_factory_test =
         pl_task_create_checked(osThreadNew(factory_monitor_task, NULL, &attr), "factory_monitor");

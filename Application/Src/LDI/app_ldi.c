@@ -10,13 +10,8 @@
 #include "app_ldi_cfg.h"
 #include "app_ldi_int_cfg.h"
 #include "app_ldi_w25_migrate.h"
-#include "pl_task_static.h"
 
-/* ---- 任务静态存储（栈 + TCB 落 CCMRAM，见 pl_task_static.h）----
- * ldi_handle_task / ldi_timer_task：启动期各创建一次、永不退出。
- * 两者共从 ucHeap 移出 2×1144B，CCM 占 2×1124B。 */
-PL_TASK_STATIC_STORAGE(ldi_handle, 256);
-PL_TASK_STATIC_STORAGE(ldi_timer, 256);
+/* 任务栈动态分配：CCM 已被 1-260 大屏显存占满，详见 doc/06_SRAM内部分数据迁移/04_current_memory_occupancy.md */
 #include "app_board_net_cfg.h"
 #include "app_tcp_client.h"
 #include "app_tcp_server.h"
@@ -79,18 +74,16 @@ static const osMessageQueueAttr_t s_tx_queue_attr = {
     .mq_size = sizeof(s_tx_items),
 };
 
-PL_TASK_STATIC_STORAGE(ldi_tx, 512);
 static void ldi_tx_task(void *argument);
 
 static void ldi_tx_task(void *argument)
 {
     (void)argument;
-    /* 接收缓冲必须落普通 SRAM（.bss），不能放本任务栈：ldi_tx 栈由
-     * PL_TASK_STATIC_STORAGE 放在 .ccmram，而 UDP 发送是零拷贝
-     * （netbuf_ref 直接登记指针，DMA 只能寻址 SRAM），udp_ch_send 对与
-     * [_sccmram,_eccmram) 相交的载荷一律拒发（返回 -1）——放栈上会让
-     * LDI 配置类命令（0AH/0BH/1DH/1EH）在 UDP 通道执行成功却不回包。
-     * 单消费者任务顺序使用，静态化无并发风险。 */
+    /* 接收缓冲必须落普通 SRAM（.bss），不能放本任务栈（任务栈现为动态
+     * 堆，同样不可 DMA 寻址）：UDP 发送是零拷贝（netbuf_ref 直接登记
+     * 指针，DMA 只能寻址 SRAM），udp_ch_send 对与 [_sccmram,_eccmram)
+     * 相交的载荷一律拒发（返回 -1）——放栈上会让 LDI 配置类命令
+     * （0AH/0BH/1DH/1EH）在 UDP 通道执行成功却不回包。 */
     static ldi_tx_item_t item;
     for (;;) {
         if (osMessageQueueGet(s_tx_queue, &item, nullptr, osWaitForever) == osOK) {
@@ -493,21 +486,21 @@ osThreadId_t g_ldi_task_handle;
 const osThreadAttr_t ldi_task_attr = {
     .name       = "ldi_handle_task",
     .priority   = (osPriority_t)osPriorityNormal,
-    PL_TASK_STATIC_ATTR(ldi_handle, 256),
+    .stack_size = 256U * sizeof(uint32_t),
 };
 
 osThreadId_t g_ldi_timer_task_handle;
 const osThreadAttr_t ldi_timer_task_attr = {
     .name       = "ldi_timer_task",
     .priority   = (osPriority_t)osPriorityNormal,
-    PL_TASK_STATIC_ATTR(ldi_timer, 256),
+    .stack_size = 256U * sizeof(uint32_t),
 };
 
 osThreadId_t g_ldi_tx_task_handle;
 const osThreadAttr_t ldi_tx_task_attr = {
     .name       = "ldi_tx_task",
     .priority   = (osPriority_t)osPriorityNormal,
-    PL_TASK_STATIC_ATTR(ldi_tx, 512),
+    .stack_size = 512U * sizeof(uint32_t),
 };
 
 /* ================================================================
