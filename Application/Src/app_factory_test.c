@@ -181,7 +181,8 @@ static void factory_monitor_task(void *argument)
     for (;;) {
     idle_restart:
         /* ===== IDLE: 等待 TEST 激活（业务数据中止 → 重新 IDLE） ===== */
-        app_frame_scroll_stop(); /* 业务数据中止序列 → 停滚动演示 */
+        if (s_factory_active)
+            app_frame_scroll_stop(); /* 仅中止进行中的序列时停滚动演示 */
         s_factory_abort  = false; /* 进入检测序列前清中止标志 */
         s_factory_active = false; /* 回 IDLE 即退出激活态 */
         if (!_factory_wait_tst(osWaitForever))

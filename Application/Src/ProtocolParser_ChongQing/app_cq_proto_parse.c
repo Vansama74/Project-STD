@@ -12,6 +12,7 @@
 #include "cJSON.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---- 类型安全提取宏（JSON 对象字段）----
@@ -57,6 +58,7 @@ static const struct {
     {"setip", CQ_PCMD_SETIP},
     {"screen", CQ_PCMD_SCREEN},
     {"full", CQ_PCMD_FULL},
+    {"rolltext1", CQ_PCMD_ROLLTEXT1},
 };
 
 /**
@@ -120,19 +122,23 @@ static uint8_t _cq_font_from_str(const char *s)
 }
 
 /**
- * @brief  颜色字符串 "r"/"g"/"y" → 0红/1绿/2黄；非法回默认绿(1)。
+ * @brief  颜色字符串 "r"/"g"/"y"/"b"/"p"/"c"/"w"
+ *         → 0红/1绿/2黄/3蓝/4紫/5青/6白；非法回默认绿(1)。
  */
 static uint8_t _cq_color_from_str(const char *s)
 {
     if (s == NULL)
         return 1;
-    if (s[0] == 'r')
-        return 0;
-    if (s[0] == 'g')
-        return 1;
-    if (s[0] == 'y')
-        return 2;
-    return 1; /* 非法颜色回默认绿 */
+    switch (s[0]) {
+        case 'r': return 0;
+        case 'g': return 1;
+        case 'y': return 2;
+        case 'b': return 3;
+        case 'p': return 4;
+        case 'c': return 5;
+        case 'w': return 6;
+        default:  return 1; /* 非法颜色回默认绿 */
+    }
 }
 
 /**
@@ -150,6 +156,39 @@ static char *_cq_text_dup(const char *src, size_t *used, size_t len)
 }
 
 /**
+ * @brief  提取 ln0~ln7 文本行（s 字号 / c 颜色 / t 文本），供 text1/rolltext1 共用。
+ * @note   文本总量超限时置 *sta = CQ_PARSE_ERR_PARAM。
+ */
+static void _cq_parse_lines(cJSON *root, cq_line_t *ln, cq_parse_sta_t *sta)
+{
+    size_t used = 0;
+    for (uint8_t i = 0; i < 8; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "ln%u", (unsigned)i);
+        cJSON *o = CQ_JSON_GET_OBJ(root, key);
+        if (o == NULL)
+            continue;
+
+        const char *t = CQ_JSON_GET_STR(o, "t");
+        if (t == NULL)
+            continue; /* 无文本 → 该行跳过 */
+
+        size_t tlen = strlen(t);
+        char *dup    = _cq_text_dup(t, &used, tlen);
+        if (dup == NULL) {
+            *sta = CQ_PARSE_ERR_PARAM; /* 文本总量超限 */
+            return;
+        }
+        cq_line_t *L = &ln[i];
+        L->valid     = true;
+        L->font      = _cq_font_from_str(CQ_JSON_GET_STR(o, "s"));
+        L->color     = _cq_color_from_str(CQ_JSON_GET_STR(o, "c"));
+        L->text      = dup;
+        L->text_len  = (uint16_t)tlen;
+    }
+}
+
+/**
  * @brief  提取 text1：scr + ln0~ln7（s 字号 / c 颜色 / t 文本）。
  */
 static void _cq_parse_text1(cJSON *root, cq_parsed_cmd_t *cmd)
@@ -157,31 +196,65 @@ static void _cq_parse_text1(cJSON *root, cq_parsed_cmd_t *cmd)
     cJSON *scr = cJSON_GetObjectItem(root, "scr");
     cmd->p.text1.scr_clear = (scr && cJSON_IsNumber(scr) && scr->valueint == 0);
 
-    size_t used = 0;
-    for (uint8_t i = 0; i < 8; i++) {
-        char key[8];
-        snprintf(key, sizeof(key), "ln%u", (unsigned)i);
-        cJSON *ln = CQ_JSON_GET_OBJ(root, key);
-        if (ln == NULL)
-            continue;
+    _cq_parse_lines(root, cmd->p.text1.ln, &cmd->sta);
+}
 
-        const char *t = CQ_JSON_GET_STR(ln, "t");
-        if (t == NULL)
-            continue; /* 无文本 → 该行跳过 */
-
-        size_t tlen = strlen(t);
-        char *dup    = _cq_text_dup(t, &used, tlen);
-        if (dup == NULL) {
-            cmd->sta = CQ_PARSE_ERR_PARAM; /* 文本总量超限 */
-            return;
-        }
-        cq_line_t *L       = &cmd->p.text1.ln[i];
-        L->valid           = true;
-        L->font            = _cq_font_from_str(CQ_JSON_GET_STR(ln, "s"));
-        L->color           = _cq_color_from_str(CQ_JSON_GET_STR(ln, "c"));
-        L->text            = dup;
-        L->text_len        = (uint16_t)tlen;
+/**
+ * @brief  int 字段兼容提取：接受 JSON 数字与数字字符串（协议文档示例
+ *         speed 为字符串 "1"，工具侧为数字，两种都要收）。
+ */
+static int _cq_json_int_compat(cJSON *root, const char *key, int default_val)
+{
+    cJSON *item = cJSON_GetObjectItem(root, key);
+    if (item == NULL)
+        return default_val;
+    if (cJSON_IsNumber(item))
+        return item->valueint;
+    if (cJSON_IsString(item) && item->valuestring != NULL) {
+        char *end = NULL;
+        long v    = strtol(item->valuestring, &end, 10);
+        if (end != item->valuestring && *end == '\0')
+            return (int)v;
     }
+    return default_val;
+}
+
+/**
+ * @brief  提取 rolltext1（4.2.4 滚动显示文字信息）：scr + dir + speed + ln0~ln7。
+ * @note   dir 映射为 frame_scroll_dir_t（left=0/right=1/up=2/down=3）；
+ *         speed 1..5 直接对应 FRAME_SCROLL_LEVEL_x（兼容字符串形式）。
+ */
+static void _cq_parse_rolltext1(cJSON *root, cq_parsed_cmd_t *cmd)
+{
+    cJSON *scr = cJSON_GetObjectItem(root, "scr");
+    cmd->p.rolltext1.scr_clear = (scr && cJSON_IsNumber(scr) && scr->valueint == 0);
+
+    const char *dir = CQ_JSON_GET_STR(root, "dir");
+    if (dir == NULL) {
+        cmd->sta = CQ_PARSE_ERR_PARAM;
+        return;
+    }
+    if (strcmp(dir, "left") == 0)
+        cmd->p.rolltext1.dir = 0;
+    else if (strcmp(dir, "right") == 0)
+        cmd->p.rolltext1.dir = 1;
+    else if (strcmp(dir, "up") == 0)
+        cmd->p.rolltext1.dir = 2;
+    else if (strcmp(dir, "down") == 0)
+        cmd->p.rolltext1.dir = 3;
+    else {
+        cmd->sta = CQ_PARSE_ERR_PARAM;
+        return;
+    }
+
+    int speed = _cq_json_int_compat(root, "speed", -1);
+    if (speed < 1 || speed > 5) {
+        cmd->sta = CQ_PARSE_ERR_PARAM;
+        return;
+    }
+    cmd->p.rolltext1.speed = (uint8_t)speed;
+
+    _cq_parse_lines(root, cmd->p.rolltext1.ln, &cmd->sta);
 }
 
 /**
@@ -327,12 +400,16 @@ cq_parsed_cmd_t cq_parse_frame(const uint8_t *raw, uint16_t raw_len)
 
         case CQ_PCMD_FULL: {
             int color = CQ_JSON_GET_INT(root, "color", -1);
-            if (color < 0 || color > 3)
+            if (color < 0 || color > 6)
                 cmd.sta = CQ_PARSE_ERR_PARAM;
             else
                 cmd.p.full.color = color;
             break;
         }
+
+        case CQ_PCMD_ROLLTEXT1:
+            _cq_parse_rolltext1(root, &cmd);
+            break;
 
         default:
             cmd.sta = CQ_PARSE_ERR_CMD;

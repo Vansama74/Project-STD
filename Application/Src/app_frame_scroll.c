@@ -96,9 +96,10 @@ static inline void _copy_bwd(uint8_t *dst, const uint8_t *src, uint32_t n)
 /* ---- 单步平移 1px，越界像素从对侧回绕（契约①：循环滚动）----
  * 横向：显存内字拷贝平移（osKernelLock 内，开销已优化）；
  * 纵向：只改 v_phase 相位（prepare 按相位读源行），不搬显存、不持内核锁。 */
-/* ---- 通行灯固定区（右下角 32×32，与 tra1 渲染位置一致）----
- * 滚动时该区域像素钉住：横向每步先存后恢复，纵向经 dev->pin_top
- * 在 prepare 相位映射中旁路。滚动内容进入该区域不显示。 */
+/* ---- 通行灯叠加层（右下角 32×32，与 tra1 渲染位置一致）----
+ * 滚动画面照常平移（含第四行文本），叠加层由 prepare 在显示位置合成：
+ * 内容覆盖滚动画面、本身不随滚动移动。启动时快照当前区域内容，
+ * 滚动中由 tra1 经 app_frame_scroll_overlay_update 刷新。 */
 #define LANE_PIN_SIZE (32U)
 static uint8_t s_lane_pin[LANE_PIN_SIZE * LANE_PIN_SIZE];
 static bool s_lane_pin_active;
@@ -127,13 +128,8 @@ static void _step(void)
     } else {
         /* 横向：契约①，memmove 整体持 osKernelLock（scan_task prepare 锁外读 pixel_map）；
          * commit 解锁后单独调（osKernelLock 不可重入）。
-         * 通行灯固定区：平移前备份、平移后恢复（滚动内容进入该区域不显示）。 */
+         * 通行灯叠加层由 prepare 合成（本处无需处理，画面整体平移即可）。 */
         osKernelLock();
-        if (s_lane_pin_active) {
-            for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
-                _copy_fwd(&s_lane_pin[y * LANE_PIN_SIZE],
-                          &pm[((uint32_t)s_lane_y + y) * w + s_lane_x], LANE_PIN_SIZE);
-        }
         switch (dir) {
             case FRAME_SCROLL_DIR_LEFT: /* 左移：左缘移出的像素从右缘进入 */
                 for (uint16_t y = 0; y < h; y++) {
@@ -153,11 +149,6 @@ static void _step(void)
                 break;
             default:
                 break;
-        }
-        if (s_lane_pin_active) {
-            for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
-                _copy_fwd(&pm[((uint32_t)s_lane_y + y) * w + s_lane_x],
-                          &s_lane_pin[y * LANE_PIN_SIZE], LANE_PIN_SIZE);
         }
         osKernelUnlock();
 
@@ -222,16 +213,24 @@ bool app_frame_scroll_start(frame_scroll_dir_t dir, uint16_t speed_px_s)
     d->v_phase = 0U; /* 新滚动会话从零相位开始（上一会话可能残留相位偏移，
                       * 否则新渲染内容会被旧相位错位显示） */
 
-    /* 通行灯固定区：右下角 32×32（与 tra1 渲染位置一致）；屏小于 32 不钉。
-     * 纵向经 pin_top 旁路相位映射；横向每步先存后恢复。 */
+    /* 通行灯叠加层：右下角 32×32（与 tra1 渲染位置一致）；屏小于 32 不启用。
+     * 启动时快照当前区域内容；prepare 在显示位置合成（不随滚动移动）。 */
     if (d->screen_rows >= LANE_PIN_SIZE && d->screen_cols >= LANE_PIN_SIZE) {
         s_lane_x = (uint16_t)(d->screen_rows - LANE_PIN_SIZE);
         s_lane_y = (uint16_t)(d->screen_cols - LANE_PIN_SIZE);
         s_lane_pin_active = true;
-        d->pin_top = s_lane_y;
+        for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
+            _copy_fwd(&s_lane_pin[y * LANE_PIN_SIZE],
+                      &d->pixel_map[((uint32_t)s_lane_y + y) * d->screen_rows + s_lane_x],
+                      LANE_PIN_SIZE);
+        d->ov_buf = s_lane_pin;
+        d->ov_x   = s_lane_x;
+        d->ov_y   = s_lane_y;
+        d->ov_w   = LANE_PIN_SIZE;
+        d->ov_h   = LANE_PIN_SIZE;
     } else {
         s_lane_pin_active = false;
-        d->pin_top = 0U;
+        d->ov_buf = NULL;
     }
 
     /* 速度量化为「整数帧/像素」：步进间隔 = N × 一帧扫描周期（N≥1，四舍五入）。
@@ -264,8 +263,23 @@ void app_frame_scroll_stop(void)
     _unlock();
     dev_display_t *d = dev_display_get();
     if (d)
-        d->pin_top = 0U; /* 固定区随滚动会话结束解除 */
+        d->ov_buf = NULL; /* 叠加层随滚动会话结束解除 */
     /* 在途单步可能多移 1px：停在哪算哪语义允许 */
+}
+
+/**
+ * @brief  刷新通行灯叠加层内容（滚动中由 tra1 渲染后调用，固定显示不受滚动影响）。
+ * @param  px      32×32 区域首像素指针（行主序，行间间隔 stride 字节）
+ * @param  stride  行间字节间隔（= 屏宽）
+ */
+void app_frame_scroll_overlay_update(const uint8_t *px, uint16_t stride)
+{
+    if (!s_lane_pin_active || px == NULL)
+        return;
+    _lock();
+    for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
+        _copy_fwd(&s_lane_pin[y * LANE_PIN_SIZE], &px[(uint32_t)y * stride], LANE_PIN_SIZE);
+    _unlock();
 }
 
 bool app_frame_scroll_is_active(void)

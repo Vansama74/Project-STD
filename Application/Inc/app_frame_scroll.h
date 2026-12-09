@@ -5,9 +5,10 @@
  * 相位映射不搬显存；越界像素从对侧回绕；② 方向枚举 0..3 是协议映射基线，改序同步调用点；
  * ③ 速度等级 1..5，横向/纵向独立映射 px/s（纵向整体慢于横向），量化到整数帧/像素；
  * ④ stop 幂等、不清行不提交，停在哪算哪；⑤ start 内先停全部走字（单向互斥）；
- * ⑥ 无显示驱动构建 start 直接返回 false。⑦ 通行灯固定区（右下角 32×32）不随滚动
- * 移动，滚动内容不进入该区域（纵向 pin_top 旁路 / 横向每步备份恢复）。
- * 纵向相位映射依赖模组 prepare 实现（当前 1-969）。
+ * ⑥ 无显示驱动构建 start 直接返回 false。⑦ 通行灯为叠加层（右下角 32×32）：
+ * 滚动画面照常平移（含第四行文本），prepare 在显示位置合成叠加内容（不随滚动移动），
+ * tra1 经 app_frame_scroll_overlay_update 刷新。
+ * 纵向相位映射与叠加合成依赖模组 prepare 实现（当前 1-969）。
  */
 
 #pragma once
@@ -61,3 +62,10 @@ void app_frame_scroll_stop(void);
 
 /** @brief 滚动是否进行中 */
 bool app_frame_scroll_is_active(void);
+
+/**
+ * @brief  刷新通行灯叠加层内容（滚动中由 tra1 渲染后调用）
+ * @param  px      32×32 区域首像素指针（行主序，行间间隔 stride 字节）
+ * @param  stride  行间字节间隔（= 屏宽）
+ */
+void app_frame_scroll_overlay_update(const uint8_t *px, uint16_t stride);

@@ -201,23 +201,29 @@ static void _cq_render_gbk_line(const char *text, uint16_t len, uint16_t y,
 }
 
 /**
- * @brief  清文本区（scr==0 清屏语义）：只清通行灯固定区之上的区域。
+ * @brief  清文本区（scr==0 清屏语义）：只清通行灯区之外的区域。
  * @note   右下角 32×32 由 tra1 独占（始终固定），文本类命令不碰；
- *         屏小于 32×32 时无固定区，回退整屏清黑。
+ *         第四行（y≥96）的左段属于文本区，照清；屏小于 32×32 回退整屏清黑。
  */
 static void _cq_clear_text_area(dev_display_t *d)
 {
-    uint16_t h = d->screen_cols;
-    if (h >= 32U)
-        h = (uint16_t)(h - 32U);
-    app_render(&(render_cfg_t){
-        .type = RENDER_FILL,
-        .x = 0,
-        .y = 0,
-        .w = d->screen_rows,
-        .h = h,
-        .color = COLOR_BLACK,
-    });
+    uint16_t w = d->screen_rows, h = d->screen_cols;
+    if (w >= 32U && h >= 32U) {
+        app_render(&(render_cfg_t){
+            .type = RENDER_FILL, .x = 0, .y = 0, .w = w, .h = (uint16_t)(h - 32U),
+            .color = COLOR_BLACK,
+        });
+        app_render(&(render_cfg_t){
+            .type = RENDER_FILL, .x = 0, .y = (uint16_t)(h - 32U),
+            .w = (uint16_t)(w - 32U), .h = 32U,
+            .color = COLOR_BLACK,
+        });
+    } else {
+        app_render(&(render_cfg_t){
+            .type = RENDER_FILL, .x = 0, .y = 0, .w = w, .h = h,
+            .color = COLOR_BLACK,
+        });
+    }
 }
 
 /**
@@ -257,6 +263,8 @@ static void _cq_exec_text1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
 
 /**
  * @brief  tra1：右下角 32×32 红叉 / 绿箭位图（先清该区域再绘制）。
+ * @note   滚动中不打断滚动：位图写入叠加层（固定显示、不随滚动移动），
+ *         显存区域渲染后立即恢复，避免十字像素混入滚动画面（残影）。
  */
 static void _cq_exec_tra1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   (void)ch;
@@ -268,6 +276,15 @@ static void _cq_exec_tra1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
 
   uint16_t x = (uint16_t)(d->screen_rows - 32U);
   uint16_t y = (uint16_t)(d->screen_cols - 32U);
+  const bool scrolling = app_frame_scroll_is_active();
+
+  /* 滚动中：备份区域 → 渲染 → 进叠加层 → 恢复区域（防残影） */
+  static uint8_t s_tra_save[32U * 32U];
+  if (scrolling) {
+    for (uint16_t r = 0; r < 32U; r++)
+      memcpy(&s_tra_save[r * 32U],
+             &d->pixel_map[((uint32_t)y + r) * d->screen_rows + x], 32U);
+  }
 
   app_render(&(render_cfg_t){
       .type = RENDER_FILL,
@@ -287,6 +304,17 @@ static void _cq_exec_tra1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
       .bitmap =
           (cmd->p.tra1.turn == 1U) ? s_cq_bmp_green_arrow : s_cq_bmp_red_cross,
   });
+
+  /* 渲染结果（黑底+十字）同步进叠加层（无论是否滚动，保持下次滚动启动时一致） */
+  app_frame_scroll_overlay_update(&d->pixel_map[(uint32_t)y * d->screen_rows + x],
+                                  d->screen_rows);
+
+  if (scrolling) {
+    for (uint16_t r = 0; r < 32U; r++)
+      memcpy(&d->pixel_map[((uint32_t)y + r) * d->screen_rows + x],
+             &s_tra_save[r * 32U], 32U);
+  }
+
   dev_display_commit_frame(d);
 }
 

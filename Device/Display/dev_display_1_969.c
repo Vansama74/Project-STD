@@ -136,22 +136,23 @@ static void _1_969_prepare(dev_display_t *dev)
     for (uint16_t row = row_begin; row < row_end; row++) {
         /* 垂直滚动相位映射：显示行 row 读逻辑行 (row+v_phase)%screen_cols。
          * 整帧纵向滚动不搬显存，只改相位（内容向上平移 v_phase 行）。
-         * 固定区（row ≥ pin_top，通行灯等）：不随相位滚动，滚动内容不进入。 */
-        uint16_t src_row;
-        if (dev->pin_top != 0U && row >= dev->pin_top) {
-            src_row = row;
-        } else {
-            src_row = row + dev->v_phase;
-            if (src_row >= screen_cols)
-                src_row = (uint16_t)(src_row - screen_cols);
-        }
+         * 叠加层：row 落在 (ov_y, ov_y+ov_h) 且 ov_buf 有效时，
+         * 列 [ov_x, ov_x+ov_w) 读叠加缓冲（通行灯固定显示，覆盖滚动画面）。 */
+        uint16_t src_row = row + dev->v_phase;
+        if (src_row >= screen_cols)
+            src_row = (uint16_t)(src_row - screen_cols);
         const uint8_t *src = pixel_map + (uint16_t)(src_row * screen_rows);
         uint8_t *dst = hub75_buff + _1_969_row_dst[row];
+
+        uint16_t split = screen_rows; /* 叠加列起点；无叠加=整行 */
+        const uint8_t *ovbuf = (const uint8_t *)dev->ov_buf; /* 本地副本，volatile 只对指针本身 */
+        if (ovbuf != NULL && row >= dev->ov_y && row < (uint16_t)(dev->ov_y + dev->ov_h))
+            split = dev->ov_x;
 
         /* 8 字节展开：整帧重排必须塞进一帧的行间空闲窗口（否则末行每帧多亮，
          * 纵向滚动时呈现为固定亮带/顿挫）。展开后循环开销约为逐字节的 1/4。 */
         uint16_t col = 0;
-        for (; (uint32_t)col + 8U <= screen_rows; col += 8U) {
+        for (; (uint32_t)col + 8U <= split; col += 8U) {
             dst[0]  = src[0];
             dst[2]  = src[1];
             dst[4]  = src[2];
@@ -163,9 +164,18 @@ static void _1_969_prepare(dev_display_t *dev)
             src += 8;
             dst += 16;
         }
-        for (; col < screen_rows; col++) {
+        for (; col < split; col++) {
             *dst = *src++;
             dst += 2U;
+        }
+
+        /* 叠加列段：读叠加缓冲（连续行存） */
+        if (split < screen_rows) {
+            const uint8_t *ov = &ovbuf[((uint32_t)row - dev->ov_y) * dev->ov_w];
+            for (uint16_t k = 0; k < dev->ov_w; k++) {
+                *dst = ov[k];
+                dst += 2U;
+            }
         }
     }
 }
