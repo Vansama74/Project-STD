@@ -278,8 +278,12 @@ static void _cq_exec_tra1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   uint16_t y = (uint16_t)(d->screen_cols - 32U);
   const bool scrolling = app_frame_scroll_is_active();
 
-  /* 滚动中：备份区域 → 渲染 → 进叠加层 → 恢复区域（防残影） */
+  /* 滚动中：备份区域 → 渲染 → 进叠加层 → 恢复区域（防残影）。
+   * 整段持 osKernelLock：与滚动任务的横向拷贝互斥——拷贝若夹在备份与
+   * 恢复之间，恢复会把旧像素写回，旧内容混入滚动画面（残影）。 */
   static uint8_t s_tra_save[32U * 32U];
+  if (scrolling)
+    osKernelLock();
   if (scrolling) {
     for (uint16_t r = 0; r < 32U; r++)
       memcpy(&s_tra_save[r * 32U],
@@ -313,6 +317,7 @@ static void _cq_exec_tra1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
     for (uint16_t r = 0; r < 32U; r++)
       memcpy(&d->pixel_map[((uint32_t)y + r) * d->screen_rows + x],
              &s_tra_save[r * 32U], 32U);
+    osKernelUnlock();
   }
 
   dev_display_commit_frame(d);
@@ -431,6 +436,8 @@ static void _cq_exec_rolltext1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   dev_display_t *d = dev_display_get();
   if (d == NULL)
     return;
+
+  app_frame_scroll_stop(); /* 先归一化停止上一会话：渲染不得与滚动步进竞争 pixel_map */
 
   if (cmd->p.rolltext1.scr_clear)
     _cq_clear_text_area(d);

@@ -154,6 +154,8 @@ static void _scroll_normalize(dev_display_t *d)
                       &s_lane_pin[y * LANE_PIN_SIZE], LANE_PIN_SIZE);
     }
 
+    d->ov_buf = NULL; /* 锁内清叠加指针：prepare 不会看到半清状态（单帧闪烁根除） */
+
     osKernelUnlock();
 }
 
@@ -266,7 +268,9 @@ bool app_frame_scroll_start(frame_scroll_dir_t dir, uint16_t speed_px_s)
 
     /* 通行灯叠加层：右下角 32×32（与 tra1 渲染位置一致）；屏小于 32 不启用。
      * 仅在从未被 tra1 更新过时做首次快照（否则滚动启动会覆盖掉 tra1 已写入的
-     * 红叉/绿箭——文本行渲染会把显存该区域填黑，快照会把黑写进叠加层）。 */
+     * 红叉/绿箭——文本行渲染会把显存该区域填黑，快照会把黑写进叠加层）。
+     * 几何字段在锁内接线：prepare 不会读到新旧几何混搭。 */
+    osKernelLock();
     if (d->screen_rows >= LANE_PIN_SIZE && d->screen_cols >= LANE_PIN_SIZE) {
         s_lane_x = (uint16_t)(d->screen_rows - LANE_PIN_SIZE);
         s_lane_y = (uint16_t)(d->screen_cols - LANE_PIN_SIZE);
@@ -286,6 +290,7 @@ bool app_frame_scroll_start(frame_scroll_dir_t dir, uint16_t speed_px_s)
         s_lane_pin_active = false;
         d->ov_buf = NULL;
     }
+    osKernelUnlock();
 
     /* 速度量化为「整数帧/像素」：步进间隔 = N × 一帧扫描周期（N≥1，四舍五入）。
      * 提交只在帧边界生效，非整数帧的间隔会让实际步进在相邻两档间交替
@@ -316,10 +321,7 @@ void app_frame_scroll_stop(void)
     s_active = false;
     _unlock();
 
-    dev_display_t *d = dev_display_get();
-    _scroll_normalize(d); /* 相位烘焙 + 叠加层写回，显示回到恒等映射 */
-    if (d)
-        d->ov_buf = NULL; /* 叠加层随滚动会话结束解除 */
+    _scroll_normalize(dev_display_get()); /* 相位烘焙 + 叠加层写回 + 锁内清叠加指针 */
     /* 在途单步可能多移 1px：停在哪算哪语义允许 */
 }
 
