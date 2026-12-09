@@ -135,10 +135,16 @@ static void _1_969_prepare(dev_display_t *dev)
 
     for (uint16_t row = row_begin; row < row_end; row++) {
         /* 垂直滚动相位映射：显示行 row 读逻辑行 (row+v_phase)%screen_cols。
-         * 整帧纵向滚动不搬显存，只改相位（内容向上平移 v_phase 行）。 */
-        uint16_t src_row = row + dev->v_phase;
-        if (src_row >= screen_cols)
-            src_row = (uint16_t)(src_row - screen_cols);
+         * 整帧纵向滚动不搬显存，只改相位（内容向上平移 v_phase 行）。
+         * 固定区（row ≥ pin_top，通行灯等）：不随相位滚动，滚动内容不进入。 */
+        uint16_t src_row;
+        if (dev->pin_top != 0U && row >= dev->pin_top) {
+            src_row = row;
+        } else {
+            src_row = row + dev->v_phase;
+            if (src_row >= screen_cols)
+                src_row = (uint16_t)(src_row - screen_cols);
+        }
         const uint8_t *src = pixel_map + (uint16_t)(src_row * screen_rows);
         uint8_t *dst = hub75_buff + _1_969_row_dst[row];
 

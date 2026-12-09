@@ -71,6 +71,10 @@ struct dev_display {
     /* 垂直滚动相位：prepare 时显示行 y 读逻辑行 (y+v_phase)%screen_cols。
      * 仅整帧滚动模块写（volatile），模组 prepare 未实现映射时恒为 0 无影响。 */
     volatile uint16_t v_phase;
+
+    /* 固定区顶行：显示行 ≥ pin_top 不做相位映射（通行灯等钉住区域，
+     * 滚动内容不进入该区域）；0 = 无固定区。仅整帧滚动模块写。 */
+    volatile uint16_t pin_top;
 };
 
 /* ---- 通用 API ---- */
