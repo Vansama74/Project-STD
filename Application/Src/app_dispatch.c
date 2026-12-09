@@ -14,6 +14,7 @@
 #include "bit_utils.h"
 #include "initcall.h"
 #include "app_factory_test.h"
+#include "app_frame_scroll.h"
 #include "app_render.h" /* app_render_font_size_supported：生效字号判定的「本机支持」判据 */
 
 /* ---- WAIT 头阻塞预算（any_wait 强制重同步阈值）----
@@ -674,6 +675,7 @@ void app_channel_dispatch(const channel_t *ch, const uint8_t *data, uint16_t len
 
     // 关闭工厂模式
     app_factory_mode_interrupt();
+    app_frame_scroll_stop(); /* 业务帧到达 → 停整帧滚动 */
 
     /* 通知帧分发任务：传入通道指针的地址（不是通道结构体的地址）
      * 队列每项大小为 sizeof(channel_t *)，拷贝的是指针值本身。

@@ -16,6 +16,7 @@
 #include "dev_key.h"
 #include "app_render.h"
 #include "app_dispatch.h"
+#include "app_frame_scroll.h"
 #include "app_light_sensor.h"
 #include "app_test.h"
 #include "dev_io_ctrl.h"
@@ -130,6 +131,35 @@ static void _aging_fill_screen(font_size_t size, font_type_t type, const char *c
     dev_display_commit_frame(dsp);
 }
 
+/* ---- [临时] 整帧滚动演示：先绘制内容再启动滚动（按键 1~4 切换方向/颜色）---- */
+static void _scroll_demo(dev_display_t *dsp, frame_scroll_dir_t dir, display_color_t color)
+{
+    const char *module_code = (dsp && dsp->module_code) ? dsp->module_code : "UNKNOWN";
+    char info_buf[96];
+    snprintf(info_buf, sizeof(info_buf), "FW:%s\nMD:%s\n滚动演示", PROGRAM_CODE, module_code);
+
+    dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_BLACK);
+    app_render(&(render_cfg_t){
+        .type      = RENDER_TEXT,
+        .x         = 0,
+        .y         = 0,
+        .w         = dsp->screen_rows,
+        .h         = dsp->screen_cols,
+        .color     = color,
+        .text      = info_buf,
+        .len       = strlen(info_buf),
+        .font_size = FONT_SELF_ADAPT,
+        .font_type = FONT_ST,
+        .text_enc  = FONT_ENC_UTF8,
+        .style     = &(render_style_t){
+                .h_align = ALIGN_CENTER,
+                .v_align = ALIGN_CENTER,
+        },
+    });
+    dev_display_commit_frame(dsp);
+    app_frame_scroll_start_level(dir, FRAME_SCROLL_LEVEL_3); /* 中速档，按需改 */
+}
+
 /* ================================================================
  *  factory_monitor_task
  * ================================================================ */
@@ -157,53 +187,28 @@ static void factory_monitor_task(void *argument)
             continue;
         s_factory_active = true; /* 进入检测序列：激活态（占用显示资源） */
 
-        /* ===== 第1次按键 → SHOW_CODE: 显示固件/模组信息 ===== */
-        {
-            const char *module_code = (dsp && dsp->module_code) ? dsp->module_code : "UNKNOWN";
-            char info_buf[64];
-            snprintf(info_buf, sizeof(info_buf), "FW:%s\nMD:%s", PROGRAM_CODE, module_code);
+        /* ===== 第1次按键 → LEFT 滚动演示 [临时]（原 SHOW_CODE 档）===== */
+        _scroll_demo(dsp, FRAME_SCROLL_DIR_LEFT, COLOR_GREEN);
 
-            dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_BLACK);
-            app_render(&(render_cfg_t){
-                .type      = RENDER_TEXT,
-                .x         = 0,
-                .y         = 0,
-                .w         = dsp->screen_rows,
-                .h         = dsp->screen_cols,
-                .color     = COLOR_GREEN,
-                .text      = info_buf,
-                .len       = strlen(info_buf),
-                .font_size = FONT_SELF_ADAPT,
-                .font_type = FONT_ST,
-                .text_enc  = FONT_ENC_UTF8,
-                .style     = &(render_style_t){
-                        .h_align = ALIGN_CENTER,
-                        .v_align = ALIGN_CENTER,
-                },
-            });
-        }
-
-        /* ===== 第2次按键 → RED: 全屏红色 =====   */
+        /* ===== 第2次按键 → RIGHT 滚动演示 [临时]（原 RED 档）===== */
         if (!_factory_wait_tst(osWaitForever))
             goto idle_restart;
-        dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_RED);
-        dev_display_commit_frame(dsp);
+        _scroll_demo(dsp, FRAME_SCROLL_DIR_RIGHT, COLOR_RED);
 
-        /* ===== 第3次按键 → GREEN: 全屏绿色 ===== */
+        /* ===== 第3次按键 → UP 滚动演示 [临时]（原 GREEN 档）===== */
         if (!_factory_wait_tst(osWaitForever))
             goto idle_restart;
-        dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_GREEN);
-        dev_display_commit_frame(dsp);
+        _scroll_demo(dsp, FRAME_SCROLL_DIR_UP, COLOR_YELLOW);
 
-        /* ===== 第4次按键 → YELLOW: 全屏黄色 ===== */
+        /* ===== 第4次按键 → DOWN 滚动演示 [临时]（原 YELLOW 档）===== */
         if (!_factory_wait_tst(osWaitForever))
             goto idle_restart;
-        dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_YELLOW);
-        dev_display_commit_frame(dsp);
+        _scroll_demo(dsp, FRAME_SCROLL_DIR_DOWN, COLOR_WHITE);
 
         /* ===== 第5次按键 → WHITE: 全屏白色 ===== */
         if (!_factory_wait_tst(osWaitForever))
             goto idle_restart;
+        app_frame_scroll_stop(); /* [临时] 滚动演示到此为止 */
         dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_WHITE);
         dev_display_commit_frame(dsp);
 
