@@ -9,7 +9,7 @@
  * 应答帧构造说明（文档 3.5.1 (7) 示例内部不一致）：
  *   文档 A1~A5 示例长度字段为 0x20(32) 但示例帧实际 20 字节（数据 14B，7 字），
  *   空行示例仅 7 字节。本实现维持「16B/行」固定应答（FF 16 A<n> <亮度> <16B 数据> BCC FF）
- *   以兼容既有测试工具；行存储本身已变长（≤24B，不足不补空格、超长截断）。
+ *   以兼容既有测试工具；行存储本身已变长（≤28B，不足不补空格、超长截断）。
  *   B6/B9/B8 应答按文档原文回显：FF 07 <命令> 00 <当前值> BCC FF。
  */
 
@@ -98,7 +98,7 @@ static void _sc_ol_clear_screen(void)
  */
 static void _sc_ol_exec_line(const sc_ol_line_t *p)
 {
-    /* 变长数据存储（不足不补空格，>24B 截断） */
+    /* 变长数据存储（不足不补空格，>28B 截断） */
     uint8_t n = (uint8_t)((p->text_len > SC_OL_LINE_TEXT_MAX) ? SC_OL_LINE_TEXT_MAX : p->text_len);
     memset(s_ol_lines[p->row], 0, SC_OL_LINE_TEXT_MAX);
     memcpy(s_ol_lines[p->row], p->text, n);

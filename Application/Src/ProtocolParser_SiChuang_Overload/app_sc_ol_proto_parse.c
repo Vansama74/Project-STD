@@ -4,7 +4,7 @@
  *
  * 帧结构：FF + 长度(含头尾总长，07~FF，0xFE 排除) + 命令 + 亮度(00~FF) + 数据 + BCC + FF。
  * BCC = 帧头/长度/命令/亮度/数据段五字段逐字节异或（不含尾部 FF）。
- * 全屏显示 80 数据段可变长（≤249B，随长度字段）；行显示 81~88 数据段可变长（=总长-6，≤24B）；
+ * 全屏显示 80 数据段可变长（≤249B，随长度字段）；行显示 81~88 数据段可变长（=总长-6，≤28B）；
  * 清屏/亮度/通行灯/黄闪/查询类帧长 7。行显示 8 行与 80 全屏显示。
  */
 
@@ -109,7 +109,7 @@ sc_ol_parsed_cmd_t sc_ol_parse_frame(const uint8_t *raw, uint16_t raw_len)
         case SC_OL_PCMD_LINE_7:
         case SC_OL_PCMD_LINE_8:
             /* 变长数据段（数据长度 = 总长 - 6，无固定 16B；
-             * 渲染层 FONT16 上限 24B 截断，不足不补空格） */
+             * 渲染层 FONT16 上限 28B 截断，不足不补空格） */
             cmd.p.line.row      = (uint8_t)(cmd.cmd - SC_OL_PCMD_LINE_1);
             cmd.p.line.text     = &raw[4];
             cmd.p.line.text_len = (uint16_t)(raw_len - 6U);

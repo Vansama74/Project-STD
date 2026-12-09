@@ -3,7 +3,7 @@
  * @brief   四川治超屏协议（1F，3.5.1 串口方式）公共定义
  *
  * 帧格式：`FF + 长度(1B，含头尾总长 07~FF，0xFE 排除防 RLS 吞帧) + 命令 + 亮度(00~FF) +
- * 数据(行显示变长 ≤24B；全屏可变长 ≤249B) + BCC + FF`。
+ * 数据(行显示变长 ≤28B；全屏可变长 ≤249B) + BCC + FF`。
  * BCC = 帧头/长度/命令/亮度/数据段五字段逐字节异或。
  * 全屏显示 80；行显示 81~88（支持 8 行）；清屏 94；亮度 96（00=自动调光）；
  * 通行灯 99（00红/01绿）；黄闪 98（00关/01开）；
@@ -18,9 +18,9 @@
 #define SC_OL_FRAME_LEN_MIN (7U)
 #define SC_OL_FRAME_LEN_MAX (0xFFU)
 
-/** 每行数据字节数（8 列 × 2，应答帧用；行显示数据=列数×2）与行文本上限（FONT16 24B，超长截断） */
+/** 每行数据字节数（8 列 × 2，应答帧用）与行文本上限 28B（FD 工具固定 28B 文本域，超长截断） */
 #define SC_OL_BYTES_PER_LINE (16U)
-#define SC_OL_LINE_TEXT_MAX  (24U)
+#define SC_OL_LINE_TEXT_MAX  (28U)
 #define SC_OL_LINE_COUNT     (8U)
 
 /**
@@ -63,7 +63,7 @@ typedef enum {
  */
 typedef struct {
     uint8_t row;          /**< 行索引 0~7 */
-    const uint8_t *text;  /**< 行数据（变长，≤24B 截断渲染） */
+    const uint8_t *text;  /**< 行数据（变长，≤28B 截断渲染） */
     uint16_t text_len;
 } sc_ol_line_t;
 
