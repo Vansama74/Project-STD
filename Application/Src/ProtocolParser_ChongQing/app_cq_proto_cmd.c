@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "app_board_net_cfg.h"
+#include "app_frame_scroll.h"
 #include "app_light_sensor.h"
 #include "app_render.h"
 #include "app_udp.h"
@@ -87,6 +88,7 @@ static void _cq_exec_syn1(channel_t *ch, const cq_parsed_cmd_t *cmd);
 static void _cq_exec_setip(channel_t *ch, const cq_parsed_cmd_t *cmd);
 static void _cq_exec_screen(channel_t *ch, const cq_parsed_cmd_t *cmd);
 static void _cq_exec_full(channel_t *ch, const cq_parsed_cmd_t *cmd);
+static void _cq_exec_rolltext1(channel_t *ch, const cq_parsed_cmd_t *cmd);
 
 /* ---- 命令分发表（JSON 命令名 → 处理函数）---- */
 static const struct {
@@ -105,10 +107,11 @@ static const struct {
     {CQ_PCMD_SETIP, _cq_exec_setip},
     {CQ_PCMD_SCREEN, _cq_exec_screen},
     {CQ_PCMD_FULL, _cq_exec_full},
+    {CQ_PCMD_ROLLTEXT1, _cq_exec_rolltext1},
 };
 
 /**
- * @brief  协议颜色 0红/1绿/2黄 → 显示颜色；越界回退绿。
+ * @brief  协议行颜色 0红/1绿/2黄/3蓝/4紫/5青/6白 → 显示颜色；越界回退绿。
  */
 static display_color_t _cq_map_color(uint8_t idx) {
   switch (idx) {
@@ -118,6 +121,14 @@ static display_color_t _cq_map_color(uint8_t idx) {
     return COLOR_GREEN;
   case 2:
     return COLOR_YELLOW;
+  case 3:
+    return COLOR_BLUE;
+  case 4:
+    return COLOR_PURPLE;
+  case 5:
+    return COLOR_CYAN;
+  case 6:
+    return COLOR_WHITE;
   default:
     return COLOR_GREEN;
   }
@@ -190,8 +201,29 @@ static void _cq_render_gbk_line(const char *text, uint16_t len, uint16_t y,
 }
 
 /**
- * @brief  text1：scr==0 先全屏清黑；ln0~ln7 逐行渲染
+ * @brief  清文本区（scr==0 清屏语义）：只清通行灯固定区之上的区域。
+ * @note   右下角 32×32 由 tra1 独占（始终固定），文本类命令不碰；
+ *         屏小于 32×32 时无固定区，回退整屏清黑。
+ */
+static void _cq_clear_text_area(dev_display_t *d)
+{
+    uint16_t h = d->screen_cols;
+    if (h >= 32U)
+        h = (uint16_t)(h - 32U);
+    app_render(&(render_cfg_t){
+        .type = RENDER_FILL,
+        .x = 0,
+        .y = 0,
+        .w = d->screen_rows,
+        .h = h,
+        .color = COLOR_BLACK,
+    });
+}
+
+/**
+ * @brief  text1：scr==0 先清文本区；ln0~ln7 逐行渲染
  *         （行号限制：ln4 字号≤24，ln5~ln7 字号≤16；行超出屏高跳过）。
+ * @note   任何 text1 到达都停止整帧滚动（2019.12.11：清屏/新内容即停）。
  */
 static void _cq_exec_text1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   (void)ch;
@@ -199,16 +231,10 @@ static void _cq_exec_text1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   if (d == NULL)
     return;
 
-  if (cmd->p.text1.scr_clear) {
-    app_render(&(render_cfg_t){
-        .type = RENDER_FILL,
-        .x = 0,
-        .y = 0,
-        .w = 0,
-        .h = 0,
-        .color = COLOR_BLACK,
-    });
-  }
+  app_frame_scroll_stop(); /* 新显示内容 → 停整帧滚动 */
+
+  if (cmd->p.text1.scr_clear)
+    _cq_clear_text_area(d);
 
   for (uint8_t i = 0; i < 8; i++) {
     const cq_line_t *L = &cmd->p.text1.ln[i];
@@ -365,18 +391,57 @@ static void _cq_exec_screen(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   s_cq_screen_led = cmd->p.screen.led;
 }
 
+/**
+ * @brief  rolltext1（4.2.4 滚动显示文字信息）：先渲染文本行（布局同 text1），
+ *         再启动整帧滚动（dir → 四向，speed 1..5 → 速度等级）。
+ * @note   x/y 字段协议标注「未定义」，行位置由本机按行号×字号排布；
+ *         scr==0 清文本区不清通行灯区（tra1 独占，始终固定）；
+ *         滚动持续到 text1/full 等新内容命令（tra1 等叠加命令不打断）。
+ */
+static void _cq_exec_rolltext1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
+  (void)ch;
+  dev_display_t *d = dev_display_get();
+  if (d == NULL)
+    return;
+
+  if (cmd->p.rolltext1.scr_clear)
+    _cq_clear_text_area(d);
+
+  for (uint8_t i = 0; i < 8; i++) {
+    const cq_line_t *L = &cmd->p.rolltext1.ln[i];
+    if (!L->valid)
+      continue;
+    /* 行号限制与 text1 一致：ln4 仅字号≤24；ln5~ln7 仅≤16，超限跳过 */
+    if (i == 4 && L->font > 24)
+      continue;
+    if (i >= 5 && L->font > 16)
+      continue;
+    uint16_t y = (uint16_t)i * L->font;
+    if ((uint32_t)y + L->font > d->screen_cols)
+      continue; /* 行超出屏高跳过 */
+    _cq_render_gbk_line(L->text, L->text_len, y, L->font,
+                        _cq_map_color(L->color));
+  }
+  dev_display_commit_frame(d);
+
+  (void)app_frame_scroll_start_level((frame_scroll_dir_t)cmd->p.rolltext1.dir,
+                                     (frame_scroll_level_t)cmd->p.rolltext1.speed);
+}
+
 /** @brief  读取 screen 命令最近记录的 led 值（-1 = 未收到过）。 */
 int cq_screen_led_get(void) { return s_cq_screen_led; }
 
 /**
- * @brief  full：0红/1绿/2黄/3白 全屏 RENDER_FILL。
- * @note   3=白：红绿双基色屏无法物理显示纯白，映射红绿全亮即黄。
+ * @brief  full：0红/1绿/2黄/3白（文档原值）/4蓝/5紫/6青（扩展）全屏 RENDER_FILL。
+ * @note   满屏色压掉一切内容（含通行灯区域）；先停整帧滚动。
  */
 static void _cq_exec_full(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   (void)ch;
   dev_display_t *d = dev_display_get();
   if (d == NULL)
     return;
+
+  app_frame_scroll_stop(); /* 满屏色压掉滚动内容 */
 
   display_color_t color;
   switch (cmd->p.full.color) {
@@ -392,9 +457,18 @@ static void _cq_exec_full(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   case 3:
     color = COLOR_WHITE;
     break;
+  case 4:
+    color = COLOR_BLUE;
+    break;
+  case 5:
+    color = COLOR_PURPLE;
+    break;
+  case 6:
+    color = COLOR_CYAN;
+    break;
   default:
     color = COLOR_BLACK;
-    break; 
+    break;
   }
   app_render(&(render_cfg_t){
       .type = RENDER_FILL,

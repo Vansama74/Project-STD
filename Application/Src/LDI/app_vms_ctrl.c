@@ -3,6 +3,7 @@
 #include "string.h"
 
 #include "app_render.h"
+#include "app_frame_scroll.h"
 
 /* ---- VMS 定时清屏 ---- */
 #define VMS_LINE_SLOT_HEIGHT (16U)
@@ -12,6 +13,7 @@ static bool     s_vms_timer_active; /* 定时器是否激活 */
 
 static void vms_clear_screen(void)
 {
+    app_frame_scroll_stop(); /* VMS 清屏 → 停整帧滚动 */
     app_render(&(render_cfg_t){
         .type  = RENDER_FILL,
         .x     = 0,
@@ -195,6 +197,7 @@ static void vms_clean_ctrl(ldi_ctrl_vms_t *ctx)
 /* ---- 公共入口 ---- */
 void vms_ctrl(ldi_ctrl_vms_t *ctx, const uint16_t text_len)
 {
+    app_frame_scroll_stop(); /* VMS 显示内容 → 停整帧滚动 */
     if (ctx->device_func_type == 0x01)
         vms_display_ctrl(ctx, text_len);
     else if (ctx->device_func_type == 0x02)

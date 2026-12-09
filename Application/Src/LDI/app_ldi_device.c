@@ -20,6 +20,7 @@
 
 #include "cmsis_os2.h"
 #include "app_render.h"
+#include "app_frame_scroll.h"
 #include "dev_display.h"
 #include "dev_io_ctrl.h"
 #include "dev_lane_light.h"
@@ -124,6 +125,7 @@ static const display_color_t s_clear_color_map[] = {
 
 static void display_fill(display_color_t color)
 {
+    app_frame_scroll_stop(); /* LDI 显示内容 → 停整帧滚动 */
     app_render(&(render_cfg_t){
         .type  = RENDER_FILL,
         .x     = 0,
@@ -312,6 +314,8 @@ ldi_dev_result_t ldi_device_display_ctrl(const ldi_ctrl_display_t *ctrl, uint16_
 {
     if (ctrl == NULL)
         return LDI_DEV_FAIL;
+
+    app_frame_scroll_stop(); /* LDI 显示内容 → 停整帧滚动 */
 
     if (ctrl->device_func_type == 0x01)
         return display_show(ctrl, text_len);
