@@ -60,6 +60,7 @@ typedef enum {
   CQ_PCMD_SETIP,          /* setip         改 IP 落盘重启 */
   CQ_PCMD_SCREEN,         /* screen        单元板选择（仅记录） */
   CQ_PCMD_FULL,           /* full          全屏单色 */
+  CQ_PCMD_ROLLTEXT1,      /* rolltext1     滚动显示文字信息 */
   CQ_PCMD_BIN_REBOOT,     /* 12B 二进制：重启请求 */
   CQ_PCMD_BIN_SEARCH,     /* 12B 二进制：IP 搜索请求 */
   CQ_PCMD_INVALID,
@@ -73,11 +74,11 @@ typedef enum {
   CQ_PARSE_ERR_PARAM, /* 参数非法 */
 } cq_parse_sta_t;
 
-/* ---- 文本行参数（text1 ln0~ln7）---- */
+/* ---- 文本行参数（text1/rolltext1 ln0~ln7）---- */
 typedef struct {
   bool valid;
   uint8_t font;  /* 16 / 24 / 32（默认 24） */
-  uint8_t color; /* 0 红 / 1 绿 / 2 黄（默认绿） */
+  uint8_t color; /* 0红/1绿/2黄/3蓝/4紫/5青/6白（默认绿） */
   const char *text;
   uint16_t text_len;
 } cq_line_t;

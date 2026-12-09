@@ -40,8 +40,14 @@ typedef struct {
             int led;
         } screen;
         struct { /* full */
-            int color; /* 0红/1绿/2黄/3白 */
+            int color; /* 0红/1绿/2黄/3白/4蓝/5紫/6青 */
         } full;
+        struct { /* rolltext1 */
+            bool scr_clear; /* scr==0 → 先全屏清黑 */
+            uint8_t dir;    /* 0左/1右/2上/3下（= frame_scroll_dir_t） */
+            uint8_t speed;  /* 1..5（= FRAME_SCROLL_LEVEL_x） */
+            cq_line_t ln[8]; /* ln0~ln7 */
+        } rolltext1;
         cq_setip_t setip; /* setip */
     } p;
 } cq_parsed_cmd_t;
