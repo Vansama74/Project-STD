@@ -286,6 +286,13 @@ bool app_frame_scroll_start(frame_scroll_dir_t dir, uint16_t speed_px_s)
         d->ov_y   = s_lane_y;
         d->ov_w   = LANE_PIN_SIZE;
         d->ov_h   = LANE_PIN_SIZE;
+
+        /* 叠加层覆盖区显存清零：该区域的显示完全由叠加层负责（prepare 合成）。
+         * 不清的话，静态渲染留在显存里的通行灯会随滚动画面平移出去，
+         * 形成「一个滚动的灯 + 一个固定的灯」（历史 bug）。 */
+        for (uint16_t y = 0; y < LANE_PIN_SIZE; y++)
+            memset(&d->pixel_map[((uint32_t)s_lane_y + y) * d->screen_rows + s_lane_x],
+                   COLOR_BLACK, LANE_PIN_SIZE);
     } else {
         s_lane_pin_active = false;
         d->ov_buf = NULL;
