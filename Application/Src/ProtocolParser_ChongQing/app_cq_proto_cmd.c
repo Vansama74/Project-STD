@@ -149,12 +149,21 @@ static void _cq_render_gbk_line(const char *text, uint16_t len, uint16_t y,
   if (d == NULL)
     return;
 
-  /* 先清该行（矩形黑色填充） */
+  /* 通行灯区列级避让：右下角 32×32 由 tra1 独占，文本行与它垂直重叠时
+   * 填黑与渲染宽度都收窄到 x < screen_rows-32——否则第四行渲染会把
+   * 显存里的红叉/绿箭擦掉，长文本字形还会直接画进灯区。 */
+  const uint16_t lane_w   = (d->screen_cols >= 32U) ? 32U : 0U;
+  const uint16_t lane_top = (uint16_t)(d->screen_cols - lane_w);
+  const uint16_t eff_w    = ((uint32_t)y + font > lane_top)
+                                ? (uint16_t)(d->screen_rows - lane_w)
+                                : d->screen_rows;
+
+  /* 先清该行（矩形黑色填充，避开通行灯区） */
   app_render(&(render_cfg_t){
       .type = RENDER_FILL,
       .x = 0,
       .y = y,
-      .w = d->screen_rows,
+      .w = eff_w,
       .h = font,
       .color = COLOR_BLACK,
   });
@@ -162,7 +171,7 @@ static void _cq_render_gbk_line(const char *text, uint16_t len, uint16_t y,
   if (text == NULL || len == 0U)
     return;
 
-  /* 字符宽度截断：按像素宽累计截断到屏宽 */
+  /* 字符宽度截断：按像素宽累计截断到有效行宽 */
   uint16_t px = 0;
   uint16_t i = 0;
   while (i < len) {
@@ -171,7 +180,7 @@ static void _cq_render_gbk_line(const char *text, uint16_t len, uint16_t y,
     if (gbk && i + 1U >= len)
       break; /* 半个 GBK 尾字节：不渲染残缺字符 */
     uint16_t w = gbk ? font : (uint16_t)(font / 2U);
-    if ((uint32_t)px + w > d->screen_rows)
+    if ((uint32_t)px + w > eff_w)
       break;
     px += w;
     i += gbk ? 2U : 1U;
@@ -183,7 +192,7 @@ static void _cq_render_gbk_line(const char *text, uint16_t len, uint16_t y,
       .type = RENDER_TEXT,
       .x = 0,
       .y = y,
-      .w = d->screen_rows,
+      .w = eff_w,
       .h = font,
       .style =
           &(render_style_t){
