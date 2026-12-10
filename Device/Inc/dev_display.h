@@ -186,7 +186,7 @@ bool dev_display_wait_sweep(uint32_t timeout_ms);
 
 /** TIM3 行同步周期（µs）：与 Core/Src/tim.c 的 TIM3 配置保持一致。
  * 改 TIM3 配置必须同步本值（滚动步进量化依赖一帧周期 = scan_lines × 本值）。 */
-#define DEV_DISPLAY_LINE_PERIOD_US 800U
+#define DEV_DISPLAY_LINE_PERIOD_US 700U
 
 /** @brief 设置亮度 (0=最暗/关闭, 8=最亮)，PWM 粒度 1/8 */
 void dev_display_set_brightness(dev_display_t *dev, uint8_t level);

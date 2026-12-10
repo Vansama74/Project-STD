@@ -354,11 +354,11 @@ bool app_frame_scroll_is_active(void)
 }
 
 /* ---- 速度等级 → px/s 映射（1..5，横向/纵向独立）----
- * 取值对齐整数帧（156Hz 扫帧 6.4ms：N 帧/像素 = 1000/(N×6.4) px/s）。
- * 纵向整体慢于横向：1/8 扫面板对纵向移动的梳齿观感更敏感，
+ * 取值对齐整数帧（179Hz 扫帧 5.6ms：N 帧/像素 = 1000/(N×5.6) px/s）。
+ * 纵向按观感独立规划（慢速档的 1px 步进抖动更明显，整体快于旧版）；
  * 同一等级编号下两轴的实际像素速度不要求相等。 */
-static const uint16_t s_level_h_speed[5] = {26U, 39U, 52U, 78U, 156U}; /* 6/4/3/2/1 帧/像素 */
-static const uint16_t s_level_v_speed[5] = {20U, 26U, 31U, 39U, 52U};  /* 8/6/5/4/3 帧/像素 */
+static const uint16_t s_level_h_speed[5] = {26U, 39U, 52U, 78U, 156U}; /* 7/5/3/2/1 帧/像素 */
+static const uint16_t s_level_v_speed[5] = {30U, 36U, 45U, 60U, 89U};  /* 6/5/4/3/2 帧/像素 */
 
 bool app_frame_scroll_start_level(frame_scroll_dir_t dir, frame_scroll_level_t level)
 {

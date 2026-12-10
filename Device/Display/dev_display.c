@@ -12,6 +12,7 @@
 #include "cmsis_os2.h"
 #include "initcall.h"
 #include "pl_tim.h"
+#include "pl_dwt.h"
 #include "pl_task_guard.h"
 #include "pl_task_static.h"
 #include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
@@ -44,6 +45,47 @@ static bool s_pending_rect_valid;
 /* TIM4 PWM 相位步进（0..7）：每行锁存时随计数器一并清零，
  * 保证每行显示窗口内的 OE 波形完全一致（否则行间亮度差会随纵向滚动显现为闪烁）。 */
 static uint8_t s_pwm_cnt;
+
+/* [临时] 快速全刷验证计数（定位后删除） */
+volatile uint32_t g_disp_dbg_fast_cnt;
+/* [临时] 计时探针（周期数 @168MHz，定位后删除） */
+volatile uint32_t g_disp_dbg_scan_max; /* ops->scan 单行最大耗时 */
+volatile uint32_t g_disp_dbg_fs_last;  /* 快速全刷最近一次总耗时 */
+volatile uint32_t g_disp_dbg_fs_max;   /* 快速全刷最大耗时 */
+
+/* [临时] 行锁存环形探针（定位后删除）：每次锁存记录行号 + 与上次锁存的
+ * 周期差。J-Link 后台直读，观察过渡帧的行显示窗口分布（暗行/亮行根因）。 */
+#define LATCH_PROBE_N (24U)
+typedef struct {
+    volatile uint32_t delta; /* 与上次锁存的周期差（168MHz 周期 = 5.95ns） */
+    volatile uint8_t row;
+} latch_probe_ent_t;
+static volatile latch_probe_ent_t g_latch_probe[LATCH_PROBE_N];
+static volatile uint32_t g_latch_probe_idx;
+static volatile uint32_t g_latch_prev_cyc;
+/* [临时] prepare 最近耗时（周期） */
+volatile uint32_t g_disp_dbg_prep_last;
+
+static inline void _latch_probe_note(uint8_t row)
+{
+    uint32_t c = pl_dwt_get_cycles();
+    uint32_t i = g_latch_probe_idx % LATCH_PROBE_N;
+    g_latch_probe[i].delta = c - g_latch_prev_cyc;
+    g_latch_probe[i].row   = row;
+    g_latch_prev_cyc       = c;
+    g_latch_probe_idx++;
+}
+
+/* [临时] 每行 OE 点亮时间累计（20µs 粒度，TIM4 ISR 内统计）：
+ * 真实亮度分布的直接度量（行窗口 × OE 占空）。J-Link 清零后
+ * 滚动一段时间再读，即得各行亮度比。定位后删除。 */
+volatile uint32_t g_row_on[8];
+volatile uint8_t g_cur_row;
+
+/* [临时] 行 7 补偿灭屏倒数（TIM4 ISR 计数，0=未武装）：在 prepare
+ * 进行到 455µs 时灭屏，截断行 7 的旧内容显示（尾部 = scan 时长，
+ * 两段合计 ≈ 700µs，消除每步 +10% 的行 7 亮脉冲）。定位后删除。 */
+static volatile uint8_t s_blank_ticks;
 
 /* ---- 实例注册（由派生模组的 hw_dev_initcall 调用）---- */
 void dev_display_register(dev_display_t *dev) { s_active_display = dev; }
@@ -147,7 +189,13 @@ static void scan_task(void *arg)
         osSemaphoreAcquire(s_scan_sem, osWaitForever);
 
         /* 模组专用扫描输出 */
-        dev->ops->scan(dev, scan_line);
+        {
+            uint32_t t0 = pl_dwt_get_cycles(); /* [临时] 诊断 */
+            dev->ops->scan(dev, scan_line);
+            uint32_t cyc = pl_dwt_get_cycles() - t0;
+            if (cyc > g_disp_dbg_scan_max)
+                g_disp_dbg_scan_max = cyc;
+        }
 
         /* OE/LAT 原子窗口（所有模组通用）。
          * 锁存后复位 TIM4 计数器与 PWM 步进相位：每行显示窗口内的 OE 波形
@@ -155,13 +203,16 @@ static void scan_task(void *arg)
         osKernelLock();
         pl_tim_irq_disable(TIM4_IRQn);
         pl_hub75_oe_set(true);
-        if (dev->ops->set_row)
+        if (dev->ops->set_row) {
+            g_cur_row = scan_line; /* [临时] 探针 */
             dev->ops->set_row(scan_line);
+        }
         pl_hub75_latch_pulse();
         pl_tim_reset_counter(tim4);
         s_pwm_cnt = 0U;
         pl_tim_irq_enable(TIM4_IRQn);
         osKernelUnlock();
+        _latch_probe_note(scan_line); /* [临时] 探针 */
 
         scan_line = (scan_line + 1) % dev->scan_lines;
 
@@ -197,9 +248,75 @@ static void scan_task(void *arg)
                 dev->dirty_rect_y     = rect_y;
                 dev->dirty_rect_w     = rect_w;
                 dev->dirty_rect_h     = rect_h;
-                if (dev->ops->prepare)
-                    dev->ops->prepare(dev);
+                /* [临时] 行 7 补偿武装：行 7 旧内容显示截止于 prepare 起点后
+                 * 455µs（455 = 700 − scan 尾部 ≈245µs），由 TIM4 ISR 计数到点
+                 * 灭屏；快刷开始前未触发则清除（prepare < 455µs 的脏矩形提交
+                 * 不需要补偿，一次性的轻微偏差不可感知）。 */
+                {
+                    uint32_t prep_us = (g_disp_dbg_prep_last + 84U) / 168U; /* 上次实测 */
+                    s_blank_ticks = (prep_us >= 455U) ? (uint8_t)((455U + 10U) / 20U) : 0U;
+                }
+                {
+                    uint32_t p0 = pl_dwt_get_cycles(); /* [临时] 诊断 */
+                    if (dev->ops->prepare)
+                        dev->ops->prepare(dev);
+                    g_disp_dbg_prep_last = pl_dwt_get_cycles() - p0;
+                }
                 dev->dirty_rect_valid = false;
+
+                /* 快速全刷：8 个扫描行背靠背移位+锁存，全程 OE 熄灭。
+                 * 1/8 扫面板的行组渐进锁存会让新帧在 6.4ms 内逐行切换，
+                 * 垂直滚动时每个字呈现「拉长又缩回」的循环；快速全刷把
+                 * 切换窗口压缩到自身时长，再以全局灭屏把它整个藏起来——
+                 * 眼睛看不到任何中间态（无 1px 剪切）。 */
+                g_disp_dbg_fast_cnt++; /* [临时] 验证计数（定位后删除） */
+                {
+                    uint32_t fs0 = pl_dwt_get_cycles(); /* [临时] 诊断 */
+                    osKernelLock();
+                    pl_tim_irq_disable(TIM4_IRQn);
+                    s_blank_ticks = 0U; /* [临时] 未触发的补偿倒数随快刷开始作废 */
+                    pl_hub75_oe_set(true);
+                    for (uint8_t l = 0; l < dev->scan_lines; l++) {
+                        dev->ops->scan(dev, l);
+                        if (dev->ops->set_row) {
+                            g_cur_row = l; /* [临时] 探针 */
+                            dev->ops->set_row(l);
+                        }
+                        pl_hub75_latch_pulse();
+                        _latch_probe_note(l); /* [临时] 探针 */
+                    }
+                    osKernelUnlock();
+                    uint32_t fsc = pl_dwt_get_cycles() - fs0;
+                    g_disp_dbg_fs_last = fsc;
+                    if (fsc > g_disp_dbg_fs_max)
+                        g_disp_dbg_fs_max = fsc;
+                }
+                /* 相位重对齐（灭屏保持到新鲜行节拍）：
+                 * 边界处理占用了行 7 的显示窗口，若立即消费合并的陈旧
+                 * 行节拍锁存行 0，行 0 的窗口只剩约半个行周期（顶部暗行，
+                 * 位置固定、不随滚动内容移动）。排空陈旧节拍、等新鲜节拍
+                 * 后立即完成行 0 的扫描+锁存：窗口恢复满 700µs。 */
+                (void)osSemaphoreAcquire(s_scan_sem, 0U);
+                (void)osSemaphoreAcquire(s_scan_sem, osWaitForever);
+                pl_tim_reset_counter(tim4);
+                s_pwm_cnt = 0U;
+                pl_hub75_oe_set(false); /* 解灭屏：行 7 显示新内容直至行 0 锁存（= scan 时长，补偿尾部） */
+                pl_tim_irq_enable(TIM4_IRQn);
+                dev->ops->scan(dev, 0);
+                osKernelLock();
+                pl_tim_irq_disable(TIM4_IRQn);
+                pl_hub75_oe_set(true);
+                if (dev->ops->set_row) {
+                    g_cur_row = 0; /* [临时] 探针 */
+                    dev->ops->set_row(0);
+                }
+                pl_hub75_latch_pulse();
+                pl_tim_reset_counter(tim4);
+                s_pwm_cnt = 0U;
+                pl_tim_irq_enable(TIM4_IRQn);
+                osKernelUnlock();
+                _latch_probe_note(0); /* [临时] 探针 */
+                scan_line = 1; /* 行 0 已锁存，主循环从行 1 继续 */
             }
 
             /* 帧边界事件：帧重排完成后才置位，等待方在下一帧起点才开始改源 */
@@ -223,6 +340,7 @@ void dev_display_start(void)
 {
     s_scan_sem = osSemaphoreNew(1, 0, NULL);
     s_sweep_evt = osEventFlagsNew(NULL);
+    pl_dwt_init(); /* [临时] 诊断计时基准 */
     if (s_scan_sem == NULL) {
         /* 信号量创建失败：scan_task 会在 osSemaphoreAcquire 上自旋并饿死
          * 低优先级任务（喂狗门控会兜底复位）。此处直接放弃显示扫描，
@@ -346,6 +464,13 @@ static void _on_tim4_period(void)
     if (dev == nullptr)
         return;
 
-    pl_hub75_oe_set(s_pwm_cnt >= dev->light_level);
+    if (s_blank_ticks != 0U) { /* [临时] 行 7 补偿灭屏倒数 */
+        if (--s_blank_ticks == 0U)
+            pl_hub75_oe_set(true);
+    } else {
+        pl_hub75_oe_set(s_pwm_cnt >= dev->light_level);
+    }
+    if (s_pwm_cnt < dev->light_level)
+        g_row_on[g_cur_row & 7U]++; /* [临时] 每行点亮时间累计 */
     s_pwm_cnt = (s_pwm_cnt + 1) & 7;
 }
