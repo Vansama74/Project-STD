@@ -60,7 +60,8 @@ int32_t pl_spi_transmit(pl_spi_handle_t h, const uint8_t *data, uint16_t size)
     uint32_t t0 = HAL_GetTick();
     while (__HAL_SPI_GET_FLAG(ctx->hspi, SPI_FLAG_BSY)) {
         if ((HAL_GetTick() - t0) > 10U) {
-            break;
+            /* BSY 超时说明总线可能已卡死，必须让调用方感知失败 */
+            return -1;
         }
     }
     return (st == HAL_OK) ? 0 : -1;

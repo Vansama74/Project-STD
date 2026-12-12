@@ -37,14 +37,20 @@ void pl_delay_ms(uint32_t ms)
  * 调度器运行后改用 osDelay 让出；启动早期（initcall 阶段，dev_eth_init
  * 的 PHY 轮询/HAL_ETH_Init 会经 pl_delay_ms 调用 HAL_Delay）回退 uwTick
  * 忙等——TIM7 时基在 HAL_Init 已启动，此时 uwTick 可用。
+ * 等待量都加 1 个 tick：osDelay/忙等从当前 tick 中途起算，加 1 才能保证
+ * 至少等 Delay ms，与 HAL 原版语义一致；HAL_MAX_DELAY 表示无限等待，
+ * 不再加，避免 +1 溢出成 0。
  */
 void HAL_Delay(uint32_t Delay)
 {
     if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
-        (void)osDelay(Delay);
+        (void)osDelay((Delay < HAL_MAX_DELAY) ? (Delay + 1U) : Delay);
     } else {
         uint32_t tickstart = HAL_GetTick();
         uint32_t wait      = Delay;
+        if (wait < HAL_MAX_DELAY) {
+            wait += (uint32_t)uwTickFreq;
+        }
         while ((HAL_GetTick() - tickstart) < wait) {
         }
     }
