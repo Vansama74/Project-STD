@@ -33,16 +33,22 @@
 #include "pl_gpio.h"
 #include "pl_iwdg.h"
 #include "pl_rtc.h"
+#include "pl_sys.h"
 #include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 
 #define SPLASH_DURATION_MS 5000U
+/* 健康确认门槛：启动后健康运行满 60s 视为本轮稳定，清零 Bootloader 崩溃计数。 */
+#define APP_HEALTH_CONFIRM_MS 60000U
 
 static void init_task(void *argument);
 
-/* ---- HalfSecTask: 500ms 喂狗 / 60s RTC 备份 / LED 翻转 ---- */
-/* 喂狗门控：关键路径心跳（EthIf 线程 1s 唤醒 / LDI 定时任务 1s）任一停摆
- * 超过 15s 即停止喂狗，由 IWDG（~33s）兜底复位——看门狗不再只证明
- * 低优先级调度还活着（8h 冻结：网口死 7h42m 仍被无条件喂狗，未复位）。 */
+/* ---- HalfSecTask: 500ms 喂狗 / 健康确认清零崩溃计数 / LED 翻转 ---- */
+/* 崩溃计数口径（RTC_BKP_DR1，Bootloader 条件 B 依据）：Bootloader 只统计
+ * IWDG 复位（每次 +1），且只统计「健康确认之前」的复位——App 完成健康确认
+ * 时清零。HardFault 由 App 在异常处理里自行 +1；健康确认之前的门控停摆
+ * 复位也由 App +1（否则开机即停摆的设备会无限软复位）；确认之后的自愈
+ * 软复位不计数。IWDG 只在 half_sec_task 自身也跑不动时兜底复位，此时
+ * Bootloader 会计数，属真停摆。 */
 extern volatile uint32_t g_ethwdg_hb;
 /* LDI 心跳经弱函数读取：Base 目标（clangd，排除 LDI 族）链接时符号不存在，
  * 弱引用解析为 NULL → LDI 不参与门控（只门控 EthIf），不影响链接。 */
@@ -56,6 +62,7 @@ static void half_sec_task(void *argument) {
   uint32_t last_eth = 0U, last_ldi = 0U;
   uint32_t stall_eth = 0U, stall_ldi = 0U;
   uint8_t armed = 0U;
+  uint8_t crash_cnt_cleared = 0U; /* 健康确认已完成标记（任务永不退出，等价静态） */
   uint32_t gate_log = 0U;
 
   for (;;) {
@@ -80,27 +87,33 @@ static void half_sec_task(void *argument) {
     }
     /* 分阈值：EthIf 是 Realtime 线程，15s 不推进=系统级停摆；LDI 定时任务
      * 是 Normal，风暴/洪泛下会被合法饿死，给 60s 宽限，避免洪泛本身
-     * 把设备推进 IWDG 复位循环。 */
+     * 把设备推进复位循环。 */
     if (armed != 0U && ((now - stall_eth) > 15000U
                         || (now - stall_ldi) > 60000U)) {
-      /* 关键路径停摆：停止喂狗，等 IWDG 复位 */
+      /* 关键路径停摆：受控软复位。健康确认之前的停摆复位计入崩溃计数
+       * （否则开机即停摆的设备会在条件 B 前无限软复位）；健康确认之后
+       * 的自愈软复位不计数。 */
       if ((now - gate_log) > 5000U) {
         gate_log = now;
         SEGGER_RTT_printf(0, "G t=%u eth=%u ldi=%u\n", (unsigned)now,
                 (unsigned)eth, (unsigned)ldi);
       }
-      osDelay(500);
+      if (crash_cnt_cleared == 0U) {
+        pl_rtc_bkup_write(pl_rtc_get_handle(), RTC_BKP_DR1,
+                pl_rtc_bkup_read(pl_rtc_get_handle(), RTC_BKP_DR1) + 1U);
+      }
+      pl_system_reset();
       continue;
     }
     pl_iwdg_refresh(pl_iwdg_get_handle());
-    /* 健康运行满 10 分钟：清零 Bootloader 的崩溃计数（RTC_BKP_DR1）。
-     * Bootloader 只在 IWDG 复位时 +1、只在条件 A/B 时清零，长期运行中
-     * 分散的 IWDG 复位会累积，>3 次即判"崩溃过频"跳 Recovery（永久失联）。
-     * 本处按"持续健康 10 分钟"视为已稳定，重置计数。 */
-    static uint8_t s_crash_cnt_cleared;
-    if (s_crash_cnt_cleared == 0U && now > 600000U) {
+    /* 健康确认：已 armed 且本轮未被门控拦下（走到了这里），健康运行满
+     * APP_HEALTH_CONFIRM_MS 即视为本轮稳定，清零 Bootloader 崩溃计数
+     * （RTC_BKP_DR1），只清一次。该计数统计健康确认之前的复位（含门控
+     * 停摆与 HardFault）；确认之后的自愈软复位不计数。 */
+    if (crash_cnt_cleared == 0U && armed != 0U
+        && now >= APP_HEALTH_CONFIRM_MS) {
       pl_rtc_bkup_write(pl_rtc_get_handle(), RTC_BKP_DR1, 0U);
-      s_crash_cnt_cleared = 1U;
+      crash_cnt_cleared = 1U;
       SEGGER_RTT_printf(0, "K t=%u dr1=0\n", (unsigned)now);
     }
     if ((++hst_div % 120U) == 0U) {
@@ -109,8 +122,8 @@ static void half_sec_task(void *argument) {
 
     /* 注：曾有「启动 30s 后每 500ms 清零 RTC_BKP_DR1」遗留块，已移除——
      * 它让 Bootloader 崩溃计数永远攒不到 4（条件 B 永不触发），并架空上方
-     * 10 分钟健康清零。现仅保留「持续健康 10 分钟」一次清零（短周期反复
-     * 崩溃才计数，长期稳定运行豁免）。 */
+     * 的健康确认清零。现仅在健康确认时清零一次：统计健康确认之前的复位
+     * （含门控停摆与 HardFault），确认之后的自愈软复位不计数。 */
 
     led_state = !led_state;
     pl_gpio_write(PL_PORT_D, 9, led_state); /* LED = PD9 */
@@ -221,10 +234,12 @@ static void init_task(void *argument) {
 
   /* 半秒周期任务。
    * 优先级 Realtime：AboveNormal 会被 Realtime 的显示扫描任务（scan_task）
-   * 饿死——负载下扫描任务占满 CPU，喂狗停止 → IWDG 复位。
+   * 饿死——负载下扫描任务占满 CPU，喂狗停止 → IWDG 复位（本任务自身
+   * 跑不动时 IWDG 兜底，Bootloader 会计数，属真停摆）。
    * Realtime + 时间片与扫描任务共存；喂狗只做刷新+LED，开销极小。
-   * 健康门控仍在：EthIf 心跳 15s 不推进 = 系统级停摆，
-   * 照停喂由 IWDG 复位。 */
+   * 健康门控：EthIf 心跳 15s / LDI 心跳 60s 不推进 = 系统级停摆，
+   * 走 pl_system_reset() 受控软复位（健康确认前计入崩溃计数，确认后
+   * 不计数）。 */
   const osThreadAttr_t hst_attr = {
       .name = "half_sec_task",
       .stack_size = 128 * 4,
