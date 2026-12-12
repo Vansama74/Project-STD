@@ -14,7 +14,6 @@
 #include "pl_tim.h"
 #include "pl_task_guard.h"
 #include "pl_task_static.h"
-#include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 
 /* ---- 任务静态存储（栈 + TCB 落 CCMRAM，见 pl_task_static.h）----
  * scan_task：Realtime 优先级、启动期创建一次、永不退出。静态化后不再占 ucHeap
@@ -197,7 +196,6 @@ void dev_display_start(void)
         /* 信号量创建失败：scan_task 会在 osSemaphoreAcquire 上自旋并饿死
          * 低优先级任务（喂狗门控会兜底复位）。此处直接放弃显示扫描，
          * 让协议/网络继续运行。 */
-        SEGGER_RTT_printf(0, "[disp] sem_new FAIL\n");
         return;
     }
 

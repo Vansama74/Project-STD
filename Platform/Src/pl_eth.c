@@ -4,7 +4,6 @@
 #include "pl_rtc.h"
 #include "pl_sys.h"
 #include <string.h>
-#include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 #include "lwip/tcpip.h"
 #include "lwip/netif.h"
 #include "lwip/etharp.h"
@@ -113,19 +112,8 @@ volatile uint32_t g_eth_tx_wedges;         /**< TX 挂起（TPS=6/TBUS）看门�
 volatile uint32_t g_eth_last_rx_tick;      /**< 最近一次帧完成时刻（看门狗判"RX 卡死"用） */
 volatile uint32_t g_eth_reboot_recoveries; /**< 重症挂起触发受控整机重启的次数（启动回读 RTC 标记） */
 
-/* ---- 临时根因诊断（RTT，定位后清理） ----
- * 区分"网口死亡"的三种候选：①判据盲区不命中；②tcpip 线程死；
- * ③重启后 ETH/netif 没起来。th/eh 不涨即对应对线程死。 */
-volatile uint32_t g_eth_tcpip_hb; /**< tcpip 线程心跳：EthWdg 每 30s 投递回调递增 */
-volatile uint32_t g_ethif_hb;     /**< EthIf 线程心跳：每次唤醒递增 */
 volatile uint32_t g_ethwdg_hb;    /**< EthWdg 任务心跳：每轮轮询递增（喂狗门控判据） */
 static volatile uint8_t s_eth_degraded; /**< 连续重启超限后降级（不再整机重启） */
-
-static void eth_diag_tcpip_cb(void *ctx)
-{
-    (void)ctx;
-    g_eth_tcpip_hb++;
-}
 static uint32_t s_wedge_since;             /**< 首次检出挂起的 tick（0=无挂起；RX 恢复后清零） */
 static uint32_t s_wedge_rx_snapshot;       /**< 首次检出时的 last_rx_tick 快照（判"RX 真恢复"用） */
 static uint16_t s_wedge_first_reason;      /**< 首次检出的原因位（受控重启标记用，防恢复动作闪动丢原因） */
@@ -235,8 +223,6 @@ static void eth_wedge_consume_reboot_mark(void)
         return;
     }
     uint32_t dmasr = pl_rtc_bkup_read(h, ETH_WEDGE_RTC_DMASR_REG);
-    SEGGER_RTT_printf(0, "R t=%u mark=%08X dsr=%08X\n",
-            (unsigned)osKernelGetTickCount(), (unsigned)mark, (unsigned)dmasr);
     eth_wedge_record((uint16_t)(((mark >> 8) & 0xFFFFU) | ETH_WEDGE_REBOOT), dmasr);
     g_eth_reboot_recoveries++;
     /* 消费后清除，避免下次正常重启误记 */
@@ -251,7 +237,7 @@ static void eth_wedge_consume_reboot_mark(void)
  * 60s 零帧探测失败链共用。连续重启 >=ETH_WEDGE_MAX_REBOOTS 次后置降级
  * 标志，不再整机重启（留在轻量恢复循环，设备可诊断）。
  */
-static void eth_wedge_try_reboot(uint16_t reason, uint32_t dmasr, uint32_t now_t)
+static void eth_wedge_try_reboot(uint16_t reason, uint32_t dmasr)
 {
     if (s_eth_degraded != 0U) {
         return;
@@ -260,8 +246,6 @@ static void eth_wedge_try_reboot(uint16_t reason, uint32_t dmasr, uint32_t now_t
     uint32_t cnt = pl_rtc_bkup_read(h, ETH_WEDGE_RTC_CNT_REG);
     if (cnt >= ETH_WEDGE_MAX_REBOOTS) {
         s_eth_degraded = 1U;
-        SEGGER_RTT_printf(0, "D t=%u cnt=%u r=%04X\n",
-                (unsigned)now_t, (unsigned)cnt, (unsigned)reason);
     } else {
         pl_rtc_bkup_write(h, ETH_WEDGE_RTC_CNT_REG, cnt + 1U);
         eth_wedge_mark_reboot(reason, dmasr);
@@ -855,10 +839,8 @@ static void eth_dma_recover(void)
 static void eth_watchdog_task(void *argument)
 {
     (void)argument;
-    uint32_t s_diag_div = 0U; /* 临时诊断节拍计数（30s 一行） */
     /* 首次运行（调度器已启动、外设已初始化）：消费上次重症重启的 RTC 标记 */
     eth_wedge_consume_reboot_mark();
-    SEGGER_RTT_printf(0, "[ethwdg] up t=%u\n", (unsigned)osKernelGetTickCount());
     for (;;) {
         osDelay(500);
         g_ethwdg_hb++; /* 喂狗门控判据：看门狗任务本身被饿死也会被发现 */
@@ -968,7 +950,7 @@ static void eth_watchdog_task(void *argument)
                  * 内；降级时不重启），窗口清零后从 IDLE 重新开始。 */
                 s_norx_state    = ETH_NORX_ST_IDLE;
                 s_norx_ref_tick = now_t;
-                eth_wedge_try_reboot(ETH_WEDGE_NO_RX_TIMEOUT, dmasr, now_t);
+                eth_wedge_try_reboot(ETH_WEDGE_NO_RX_TIMEOUT, dmasr);
             } else {
                 /* 委托可能被 EthIf 的 ETH_REBUILD_MIN_INTERVAL_MS 限频
                  * 丢弃（标志被消费但未重建）：重新置位，下一次唤醒执行。
@@ -993,7 +975,7 @@ static void eth_watchdog_task(void *argument)
                 s_norx_state    = ETH_NORX_ST_IDLE;
                 s_norx_ref_tick = now_t;
                 if ((s_norx_cb_done == 0U) || (s_norx_gw_ok != 0U)) {
-                    eth_wedge_try_reboot(ETH_WEDGE_NO_RX_TIMEOUT, dmasr, now_t);
+                    eth_wedge_try_reboot(ETH_WEDGE_NO_RX_TIMEOUT, dmasr);
                 }
             }
         } else if ((s_no_rx_armed != 0U)
@@ -1014,36 +996,6 @@ static void eth_watchdog_task(void *argument)
             continue;
         }
 
-        /* ---- 临时诊断：每 60s 一行状态 + tcpip 线程心跳探针 ----
-         * th 不涨 = tcpip 线程死；eh 不涨 = EthIf 线程死；nf 无 UP 位 =
-         * netif 没起来（候选③）；rxa 持续增长且 dsr 标志干净 = 候选①盲区。 */
-        /* 周期 10min：RTT 上行缓冲仅 1KB 且 NO_BLOCK_SKIP，未接调试器时
-         * 高频打印会写满缓冲，之后全部打印（含 W/G 故障行）被静默丢弃。
-         * 10min 一行约 8h 才填满，故障行基本都能留到接调试器读取。 */
-        if ((++s_diag_div % 1200U) == 0U) {
-            (void)tcpip_try_callback(eth_diag_tcpip_cb, NULL);
-            uint8_t pfree = 0U;
-            RX_POOL_LOCK();
-            struct memp *pm = memp_tab_RX_POOL;
-            while ((pm != NULL) && (pfree < ETH_RX_BUFFER_CNT)) {
-                pfree++;
-                pm = pm->next;
-            }
-            RX_POOL_UNLOCK();
-            struct netif *nif = netif_default;
-            SEGGER_RTT_printf(0,
-                    "E t=%u dsr=%08X rps=%u tps=%u rxa=%u al=%u pf=%u rr=%u tw=%u df=%u rb=%u dg=%u th=%u eh=%u nf=%08X\n",
-                    (unsigned)osKernelGetTickCount(), (unsigned)dmasr,
-                    (unsigned)rps,
-                    (unsigned)((dmasr & ETH_DMASR_TPS_Msk) >> ETH_DMASR_TPS_Pos),
-                    (unsigned)no_rx, (unsigned)RxAllocStatus, (unsigned)pfree,
-                    (unsigned)g_eth_rx_recoveries, (unsigned)g_eth_tx_wedges,
-                    (unsigned)g_eth_dma_fault, (unsigned)g_eth_reboot_recoveries,
-                    (unsigned)s_eth_degraded,
-                    (unsigned)g_eth_tcpip_hb, (unsigned)g_ethif_hb,
-                    (unsigned)(nif != NULL ? nif->flags : 0U));
-        }
-
         if (g_eth_dma_fault == 0U && !rx_wedge && !tx_wedge && !mem_starve) {
             /* 健康满 10 分钟：清零连续重启计数（下次重症重新给 3 次机会） */
             static uint8_t s_cnt_cleared;
@@ -1051,7 +1003,6 @@ static void eth_watchdog_task(void *argument)
                 pl_rtc_handle_t hc = pl_rtc_get_handle();
                 pl_rtc_bkup_write(hc, ETH_WEDGE_RTC_CNT_REG, 0U);
                 s_cnt_cleared = 1U;
-                SEGGER_RTT_printf(0, "C t=%u\n", (unsigned)osKernelGetTickCount());
             }
             /* 只有 RX 真正恢复（检出后有新帧完成）才清零重症计时。
              * 挂起标志在 RBUS 等位的 IRQ 清除间隙会闪动，逐次清零会把
@@ -1093,14 +1044,6 @@ static void eth_watchdog_task(void *argument)
         if (g_eth_dma_fault != 0U) {
             reason |= ETH_WEDGE_FATAL;
         }
-        /* 临时诊断：原因变化时才打印，避免挂起期每 500ms 刷屏 */
-        static uint16_t s_diag_last_reason;
-        if (reason != s_diag_last_reason) {
-            s_diag_last_reason = reason;
-            SEGGER_RTT_printf(0, "W t=%u r=%04X dsr=%08X rxa=%u al=%u\n",
-                    (unsigned)osKernelGetTickCount(), (unsigned)reason,
-                    (unsigned)dmasr, (unsigned)no_rx, (unsigned)RxAllocStatus);
-        }
         eth_wedge_record(reason, dmasr);
         if (RxAllocStatus != RX_ALLOC_OK) {
             RxAllocStatus = RX_ALLOC_OK;
@@ -1123,7 +1066,7 @@ static void eth_watchdog_task(void *argument)
              * 启动时回读标记 → 事件环 + g_eth_reboot_recoveries。
              * 现场语义：可以死，但不能一直死（5s 预算内恢复）。
              * 连续重启 ≥3 次仍异常 → 降级（见 eth_wedge_try_reboot）。 */
-            eth_wedge_try_reboot(s_wedge_first_reason, dmasr, now_t);
+            eth_wedge_try_reboot(s_wedge_first_reason, dmasr);
         }
         if (persist >= ETH_WEDGE_REBUILD_MS
                 || g_eth_dma_fault != 0U || rx_closing_stuck) {
@@ -1159,7 +1102,6 @@ void ethernetif_input(void *argument)
     struct netif *netif = (struct netif *)argument;
 
     for (;;) {
-        g_ethif_hb++; /* 临时诊断：EthIf 线程存活心跳 */
         osStatus_t rx_st = osSemaphoreAcquire(RxPktSemaphore, 1000U);
         if (rx_st != osOK) {
             continue;

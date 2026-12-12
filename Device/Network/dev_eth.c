@@ -16,7 +16,6 @@
 #include "pl_net.h"
 #include "pl_dwt.h"
 #include "initcall.h"
-#include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 
 /* 出厂默认网络配置: 192.168.114.200/24, 网关 192.168.114.1（与 Bootloader/Recovery 出厂默认一致） */
 static const uint8_t g_default_ip[4]   = {192, 168, 114, 200};
@@ -73,12 +72,10 @@ void dev_eth_init(void)
             break;
         pl_delay_ms(50); /* 50ms × 200 = 最多 10s */
     }
-    SEGGER_RTT_printf(0, "[eth] phy_poll i=%u\n", (unsigned)phy_i);
 
     /* DP83848 PHY 初始化（Device 层，板级组件） */
     dev_dp83848_register_bus_io(&g_dp83848, &g_dev_dp83848_io_ctx);
     int32_t phy_ret = dev_dp83848_init(&g_dp83848);
-    SEGGER_RTT_printf(0, "[eth] phy_init r=%d\n", (int)phy_ret);
     if (phy_ret != DP83848_STATUS_OK)
         Error_Handler();
 
@@ -90,5 +87,4 @@ hw_dev_initcall(dev_eth_init);
 void dev_eth_start(void)
 {
     pl_net_init(g_default_ip, g_default_mask, g_default_gw);
-    SEGGER_RTT_printf(0, "[eth] start t=%u\n", (unsigned)osKernelGetTickCount());
 }

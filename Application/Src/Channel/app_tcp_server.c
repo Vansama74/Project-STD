@@ -23,7 +23,6 @@
 #include "app_dispatch.h"
 #include "pl_net_adapt.h"
 #include "lwip/ip.h"
-#include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 
 #define TCP_SERVER_PORT 9528
 
@@ -201,7 +200,6 @@ void tcp_server_task(void *argument)
         err_t err = netconn_bind(conn, IP_ADDR_ANY, g_port);
         if (err != ERR_OK) {
             g_tcps_bind_fail++;
-            SEGGER_RTT_printf(0, "[tcps] bind fail e=%d\n", (int)err);
             netconn_delete(conn);
             osDelay(500);
             continue;
@@ -220,7 +218,6 @@ void tcp_server_task(void *argument)
                     continue;
                 }
                 g_tcps_accept_err = (int32_t)err;
-                SEGGER_RTT_printf(0, "[tcps] accept err e=%d\n", (int)err);
                 osDelay(500);
                 break;
             }

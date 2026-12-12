@@ -34,7 +34,6 @@
 #include "pl_iwdg.h"
 #include "pl_rtc.h"
 #include "pl_sys.h"
-#include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 
 #define SPLASH_DURATION_MS 5000U
 /* 健康确认门槛：启动后健康运行满 60s 视为本轮稳定，清零 Bootloader 崩溃计数。 */
@@ -58,12 +57,10 @@ static void half_sec_task(void *argument) {
   (void)argument;
   /* run_time 已随 DR1 30s 清零块一并移除 */
   bool led_state = false;
-  uint32_t hst_div = 0U; /* 临时诊断：每 10s 打印喂狗时间戳 */
   uint32_t last_eth = 0U, last_ldi = 0U;
   uint32_t stall_eth = 0U, stall_ldi = 0U;
   uint8_t armed = 0U;
   uint8_t crash_cnt_cleared = 0U; /* 健康确认已完成标记（任务永不退出，等价静态） */
-  uint32_t gate_log = 0U;
 
   for (;;) {
     uint32_t now = osKernelGetTickCount();
@@ -93,11 +90,6 @@ static void half_sec_task(void *argument) {
       /* 关键路径停摆：受控软复位。健康确认之前的停摆复位计入崩溃计数
        * （否则开机即停摆的设备会在条件 B 前无限软复位）；健康确认之后
        * 的自愈软复位不计数。 */
-      if ((now - gate_log) > 5000U) {
-        gate_log = now;
-        SEGGER_RTT_printf(0, "G t=%u eth=%u ldi=%u\n", (unsigned)now,
-                (unsigned)eth, (unsigned)ldi);
-      }
       if (crash_cnt_cleared == 0U) {
         pl_rtc_bkup_write(pl_rtc_get_handle(), RTC_BKP_DR1,
                 pl_rtc_bkup_read(pl_rtc_get_handle(), RTC_BKP_DR1) + 1U);
@@ -114,10 +106,6 @@ static void half_sec_task(void *argument) {
         && now >= APP_HEALTH_CONFIRM_MS) {
       pl_rtc_bkup_write(pl_rtc_get_handle(), RTC_BKP_DR1, 0U);
       crash_cnt_cleared = 1U;
-      SEGGER_RTT_printf(0, "K t=%u dr1=0\n", (unsigned)now);
-    }
-    if ((++hst_div % 120U) == 0U) {
-      SEGGER_RTT_printf(0, "F t=%u\n", (unsigned)now);
     }
 
     /* 注：曾有「启动 30s 后每 500ms 清零 RTC_BKP_DR1」遗留块，已移除——
@@ -198,39 +186,28 @@ static void init_task(void *argument) {
 
   /* 复位源：Bootloader 在清标志前把原始 RCC->CSR 存入 DR10、
    * 崩溃计数副本存 DR11、跳转目标存 DR12（见 Bootloader main.c）。
-   * dr1=崩溃计数；jump=0x08040000 为 app / 0x08008000 为 Recovery。 */
-  SEGGER_RTT_printf(0, "RC pre=%08X now=%08X dr1=%u jump=%08X\n",
-          (unsigned)RTC->BKP10R, (unsigned)RCC->CSR,
-          (unsigned)RTC->BKP11R, (unsigned)RTC->BKP12R);
-  /* 不清除：Bootloader 每次启动都会重写 DR10/DR12，DR11 仅 IWDG 时写；
+   * dr1=崩溃计数；jump=0x08040000 为 app / 0x08008000 为 Recovery。
+   * 不清除：Bootloader 每次启动都会重写 DR10/DR12，DR11 仅 IWDG 时写；
    * 保留现场便于 J-Link 随时回读（不被复位清零）。 */
 
   /* 回读上次 HardFault 现场（stm32f4xx_it.c 写 RTC DR7/DR8/DR9） */
   HAL_PWR_EnableBkUpAccess();
   if (RTC->BKP9R == 0x48465A54U) {
-    SEGGER_RTT_printf(0, "HF pc=%08X cfsr=%08X\n",
-            (unsigned)RTC->BKP7R, (unsigned)RTC->BKP8R);
     RTC->BKP7R = 0U;
     RTC->BKP8R = 0U;
     RTC->BKP9R = 0U;
   }
 
-  /* 临时诊断：启动阶段时间线（配合 IWDG 无人喂窗口分析） */
-  SEGGER_RTT_printf(0, "B t=%u eth_start\n", (unsigned)osKernelGetTickCount());
   dev_eth_start();
-  SEGGER_RTT_printf(0, "B t=%u sw_init\n", (unsigned)osKernelGetTickCount());
   sw_board_init(); /* sw_initcall 自注册：协议 + 通道任务 */
 
-  SEGGER_RTT_printf(0, "B t=%u fed\n", (unsigned)osKernelGetTickCount());
   pl_iwdg_refresh(pl_iwdg_get_handle());
   int32_t ver_ret = app_board_net_cfg_fw_version_update(PROGRAM_CODE);
-  (void)ver_ret; 
+  (void)ver_ret;
 
   app_net_boot_apply();
-  SEGGER_RTT_printf(0, "B t=%u net_apply\n", (unsigned)osKernelGetTickCount());
 
   app_splash_display();
-  SEGGER_RTT_printf(0, "B t=%u splash_done\n", (unsigned)osKernelGetTickCount());
 
   /* 半秒周期任务。
    * 优先级 Realtime：AboveNormal 会被 Realtime 的显示扫描任务（scan_task）
@@ -246,7 +223,6 @@ static void init_task(void *argument) {
       .priority = osPriorityRealtime,
   };
   pl_task_create_checked(osThreadNew(half_sec_task, NULL, &hst_attr), "half_sec_task");
-  SEGGER_RTT_printf(0, "B t=%u hst_started\n", (unsigned)osKernelGetTickCount());
 
   if (app_dispatch_channel_has_proto(CH_ID_TCP_SERVER))
     app_tcp_server_start();
@@ -265,9 +241,7 @@ static void init_task(void *argument) {
   app_rs232_1_start();
 
   // app_test_run();
-  SEGGER_RTT_printf(0, "B t=%u servers\n", (unsigned)osKernelGetTickCount());
   app_default_display();
-  SEGGER_RTT_printf(0, "B t=%u init_done\n", (unsigned)osKernelGetTickCount());
   osThreadExit();
 }
 
