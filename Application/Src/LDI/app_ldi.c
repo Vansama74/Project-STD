@@ -55,11 +55,13 @@ static const osMessageQueueAttr_t s_ldi_queue_attr = {
 
 /* ---- LDI TX 队列 + 独立发送任务 ----
  * 台架 T5 实锤：对端连着不读（零窗口）时，阻塞 netconn_write 会把持 tx_lock
- * 的处理/定时任务一起卡死（0CH/0EH/1BH 全停、ping 仍通）。本 lwIP 移植的
- * LWIP_SO_SNDTIMEO 与 NETCONN_DONTBLOCK 两条标准解在 A/B 实测中都会破坏 TCP
- * 服务（原因待专项定位），故采用应用层解耦：组帧仍持 tx_lock，拷贝入队后
- * 立即返回；阻塞发送只发生在 ldi_tx_task 里——对端不读时仅该任务阻塞，
- * 处理/定时任务保持调度活跃；对端恢复接收后队列自动排空。 */
+ * 的处理/定时任务一起卡死（0CH/0EH/1BH 全停、ping 仍通）。当初 LWIP_SO_SNDTIMEO
+ * 的 A/B 实测破坏 TCP 服务，原因是：设了 send_timeout 后 netconn_write 没有
+ * bytes_written 形参，必返回 ERR_VAL——不是超时机制本身不可用。发送超时现已
+ * 在 TCP 通道层实现（app_tcp_server.c：netconn_write_partly + 5s 总预算，
+ * 写不完即置断链、由服务线程统一 teardown）；LDI TX 队列仍保留，用于把组帧与
+ * 发送解耦：组帧持 tx_lock 拷贝入队后立即返回，发送只发生在 ldi_tx_task 里，
+ * 对端停读时处理/定时任务保持调度活跃。 */
 #define LDI_TX_QUEUE_DEPTH (4U)
 typedef struct {
     channel_t *ch;

@@ -8,6 +8,13 @@
  * UAF 根治：通道实例为文件级 static 单实例，生命周期内注册一次、
  * 注销仅在服务循环退出时；ch 指针恒定，dispatch 侧 app_channel_get
  * 回验兜底；不得退化为「每客户端一 conn 任务」的并发派生模式。
+ *
+ * 发送模型：accepted 连接设 send_timeout（TCP_SRV_SEND_TIMEOUT_MS）与
+ * recv 轮询超时（TCP_SRV_RECV_POLL_MS）。tcp_send 全程持发送互斥量，
+ * 用 netconn_write_partly 在总预算内写完整帧；写不完（含部分写入——字节流
+ * 里已留下残帧，连接不可再用）只置断链标志并返回 -1，close/delete 统一
+ * 由服务线程在互斥量内完成。设了 send_timeout 后 netconn_write 没有
+ * bytes_written 形参、必返回 ERR_VAL，发送路径必须走 netconn_write_partly。
  */
 
 #include "app_tcp_server.h"
@@ -19,6 +26,17 @@
 #include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 
 #define TCP_SERVER_PORT 9528
+
+/* ---- 发送 / 接收超时（accepted 连接）----
+ * TCP_SRV_SEND_TIMEOUT_MS：单次 tcp_send 的应用层总预算（ms）。连接设了
+ *   send_timeout 后，netconn_write 无 bytes_written 形参必返回 ERR_VAL，
+ *   发送只能走 netconn_write_partly；预算内写不完整帧即判对端停读，
+ *   置断链标志、由服务线程统一 close/delete。
+ * TCP_SRV_RECV_POLL_MS：netconn_recv 的轮询超时（ms）。服务线程在每批
+ *   收包处理后或 recv 轮询超时时检查断链标志，发送侧判死的连接不会被
+ *   持续入向流量挡住 teardown，不再永久占住 accept 循环。 */
+#define TCP_SRV_SEND_TIMEOUT_MS 5000
+#define TCP_SRV_RECV_POLL_MS    500
 
 /* ---- TCP keepalive（accepted 连接；参数对齐 app_tcp_client.c 口径）----
  * 必需性：本通道是「accept → 阻塞 netconn_recv 服务单一客户端 → 断开 → 回 accept」
@@ -40,22 +58,63 @@ __STATIC_INLINE void tcp_server_keepaliveinit(struct netconn *conn)
     conn->pcb.tcp->keep_cnt   = 3;
 }
 
-/* ---- TCP 通道虚表：send = netconn_write ---- */
+/* ---- 发送互斥量 / 断链标志（文件级，随静态单实例通道）----
+ * 发送互斥量：tcp_send 的调用方跨线程（ldi_tx_task、dispatch 线程里各协议的
+ * channel_send），互斥量把同一 conn 的发送串行化（并发写会触发 ERR_INPROGRESS），
+ * 同时保证服务线程 close/delete 时没有发送仍在使用该 conn。
+ * 锁序：发送互斥量 → LwIP 核心锁（netconn_write_partly / close / delete 内部取
+ * 核心锁）；tcp_send 持锁期间不得等待服务线程，服务线程也不在持核心锁时取本锁。
+ * 断链标志：tcp_send 判定连接不可用后置位；服务线程在每批收包处理后或
+ * recv 轮询超时时读取，置位即 break 走统一的 teardown 路径。 */
+static osMutexId_t       s_tcp_tx_mutex;
+static volatile uint8_t  s_tcp_link_down;
+
+/* ---- TCP 通道虚表：send = netconn_write_partly（机制见文件头）----
+ * 持锁；conn 为空或已判断链直接拒绝。循环 netconn_write_partly 直到写完整帧、
+ * 累计耗时超 TCP_SRV_SEND_TIMEOUT_MS，或返回非 ERR_OK/ERR_WOULDBLOCK 的错误。
+ * 未写完整（含部分写入：字节流里已留下残帧）就置断链标志返回 -1；这里不调用
+ * netconn_close/delete，也不读 pcb 字段，teardown 统一由服务线程做。 */
 static int32_t tcp_send(channel_t *ch, const uint8_t *data, uint16_t len)
 {
     tcp_server_channel_t *tcp = container_of(ch, tcp_server_channel_t, me);
-    struct netconn *conn      = (struct netconn *)tcp->conn;
-    /* 零窗口看护：对端停读时未发送数据在 PCB 积压队列里堆积（snd_queuelen 逼近
-     * 上限 TCP_SND_QUEUELEN），最终把 pbuf 池吃空、饿死全网络发送路径（现场
-     * 静默失联根因）。积压已满 = 对端长期不开窗口 → 主动断链释放积压，服务
-     * 循环收到 CLSD 即回 accept，对端重连后恢复。 */
-    if (conn->pcb.tcp != NULL &&
-        conn->pcb.tcp->snd_queuelen >= TCP_SND_QUEUELEN) {
-        netconn_close(conn);
+
+    if (s_tcp_tx_mutex == NULL)
+        return -1;
+    if (osMutexAcquire(s_tcp_tx_mutex, osWaitForever) != osOK)
+        return -1;
+
+    struct netconn *conn = (struct netconn *)tcp->conn;
+    if (conn == NULL || s_tcp_link_down) {
+        osMutexRelease(s_tcp_tx_mutex);
         return -1;
     }
-    err_t err = netconn_write(conn, data, len, NETCONN_COPY);
-    return (err == ERR_OK) ? (int32_t)len : -1;
+
+    uint32_t t_start       = sys_now();
+    uint16_t written_total = 0;
+    for (;;) {
+        size_t written = 0;
+        err_t err      = netconn_write_partly(conn, data + written_total,
+                                              (size_t)(len - written_total),
+                                              NETCONN_COPY, &written);
+        written_total += (uint16_t)written;
+        if (written_total >= len)
+            break;
+        if (err != ERR_OK && err != ERR_WOULDBLOCK)
+            break;
+        if ((uint32_t)(sys_now() - t_start) >= TCP_SRV_SEND_TIMEOUT_MS)
+            break;
+        if (written == 0)
+            osDelay(2); /* 本轮零进展（零窗口）：让出 CPU，限速到预算耗尽 */
+    }
+
+    if (written_total >= len) {
+        osMutexRelease(s_tcp_tx_mutex);
+        return (int32_t)len;
+    }
+    /* 未写完整：字节流已留残帧，该连接不可再用 */
+    s_tcp_link_down = 1;
+    osMutexRelease(s_tcp_tx_mutex);
+    return -1;
 }
 
 const ch_ops_t tcp_ch_ops = {.send = tcp_send};
@@ -116,6 +175,16 @@ void tcp_server_task(void *argument)
 {
     (void)argument;
 
+    /* 发送互斥量：通道为静态单实例，整个任务生命周期只创建一次；
+     * 失败按本任务既有资源失败风格延时重试（不进入 accept 循环）。 */
+    while (s_tcp_tx_mutex == NULL) {
+        const osMutexAttr_t tx_mutex_attr = {.name     = "tcp_srv_tx_lock",
+                                             .attr_bits = osMutexPrioInherit};
+        s_tcp_tx_mutex = osMutexNew(&tx_mutex_attr);
+        if (s_tcp_tx_mutex == NULL)
+            osDelay(500);
+    }
+
     for (;;) {
         struct netconn *conn = netconn_new(NETCONN_TCP);
         if (conn == NULL) {
@@ -160,6 +229,12 @@ void tcp_server_task(void *argument)
              * 防止服务循环被不可达客户端永久占死（成因见文件头）。 */
             tcp_server_keepaliveinit(newconn);
 
+            /* 发送超时 / recv 轮询超时（含义见 TCP_SRV_SEND_TIMEOUT_MS 定义）；
+             * 新客户端接入前清掉上一连接的断链标志。 */
+            netconn_set_sendtimeout(newconn, TCP_SRV_SEND_TIMEOUT_MS);
+            netconn_set_recvtimeout(newconn, TCP_SRV_RECV_POLL_MS);
+            s_tcp_link_down = 0;
+
             /* 服务该客户端直至断开 */
             tcp_channel_init(&s_tcp_ch, newconn, &g_tcp_server_channel_tmpl);
 
@@ -183,10 +258,21 @@ void tcp_server_task(void *argument)
                         }
                     } while (netbuf_next(buf) >= 0);
                     netbuf_delete(buf);
+                    /* 每批收包处理后检查断链标志：对端持续发数据却不读回包时
+                     * recv 不会超时，不能只靠 ERR_TIMEOUT 分支发现。 */
+                    if (s_tcp_link_down)
+                        break;
+                    continue;
+                }
+                /* recv 轮询超时时再查断链标志：置位就退出 recv 循环，
+                 * 走下面的统一 teardown；否则继续服务本客户端。 */
+                if (recv_err == ERR_TIMEOUT) {
+                    if (s_tcp_link_down)
+                        break;
                     continue;
                 }
                 /* 瞬时内存压力（风暴/洪泛下 pbuf 池耗尽）不应断开客户端 */
-                if (recv_err == ERR_MEM || recv_err == ERR_TIMEOUT) {
+                if (recv_err == ERR_MEM) {
                     osDelay(2);
                     continue;
                 }
@@ -195,9 +281,16 @@ void tcp_server_task(void *argument)
             g_tcps_last_exit = (int32_t)recv_err;
             g_tcps_exit_count++;
 
-            tcp_channel_deinit(&s_tcp_ch);
-            netconn_close(newconn);
-            netconn_delete(newconn);
+            /* teardown 持发送互斥量：先注销通道（ops 失效），再 close/delete，
+             * 保证没有 tcp_send 正在使用将被释放的 conn；删完把 conn 置 NULL
+             * 再放锁，后续发送在锁内看到 NULL 直接拒绝。 */
+            if (osMutexAcquire(s_tcp_tx_mutex, osWaitForever) == osOK) {
+                tcp_channel_deinit(&s_tcp_ch);
+                netconn_close(newconn);
+                netconn_delete(newconn);
+                s_tcp_ch.conn = NULL;
+                osMutexRelease(s_tcp_tx_mutex);
+            }
             /* 回 accept 下一客户端 */
         }
 
