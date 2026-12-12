@@ -262,7 +262,7 @@ int32_t app_board_net_cfg_update(const uint8_t ip[4], const uint8_t mask[4], con
  *
  * 分支语义（与 app_board_net_cfg_update 同构）：
  *  - 空扇区：完整初始化（magic + update_sta=updated + app_info 全 0 且 crc32=0xFFFFFFFF +
- *    net_cfg 全 0）+ 填 version。调用点安排在 sw_board_init()（含 ldi_ctx_init 从双库
+ *    net_cfg 全 0）+ 填 version。调用点安排在 sw_board_init()（含 ldi_ctx_init 从 Sector 11
  *    记录回写 net_cfg）之后，正常路径不会走到此分支；若走到（例如 ldi_ctx_init 未回写），
  *    net_cfg 会被写成 0.0.0.0/port0，需由后续 0AH / 上电同步恢复；
  *  - 损坏记录（magic 无效或 CRC 错）：按空扇区处理（自愈），完整初始化后填 version；

@@ -169,12 +169,12 @@ static void _id_mirror_heal(const ldi_ctx_t *self, const app_board_id_mirror_t *
 }
 
 /**
- * @brief  LDI 上下文装载：Sector1 真源裁定 + 双库（Sector 11 + W25）配置日志自愈。
+ * @brief  LDI 上下文装载：Sector1 真源裁定 + Sector 11 配置日志自愈。
  *
- * 职责：只做配置真源裁定与自愈——网络字段以 Sector1.net_cfg 为唯一真源、双库
+ * 职责：只做配置真源裁定与自愈——网络字段以 Sector1.net_cfg 为唯一真源、Sector 11
  * 记录为恢复镜像（三分支判定）；非网络字段（host/lane/cert/modules）与 TCP Client
- * 远端装载，Sector1 空/损坏时从双库记录回写自愈；身份第二副本（Sector1 身份镜像）
- * 在双库记录丢失时救援身份并重建记录（doc/07 §18）。
+ * 远端装载，Sector1 空/损坏时从 Sector 11 记录回写自愈；身份第二副本（Sector1 身份镜像）
+ * 在 Sector 11 记录丢失时救援身份并重建记录（doc/07 §18）。
  * **不应用网络**：netif / TCP Server 口移交中立模块 app_net_boot（app_boot.c init_task
  * 在本函数之后调用 app_net_boot_apply）。三分支与中间态语义见 doc/07 §10/§11/§17。
  */
@@ -188,10 +188,10 @@ void ldi_ctx_init(ldi_ctx_t *self)
     }
 
     if (!flash_valid) {
-        /* ---- 迁移垫片（doc/07 §18.4）：双库无有效记录时，只读扫 W25 旧格式
+        /* ---- 迁移垫片（doc/07 §18.4）：Sector 11 无有效记录时，只读扫 W25 旧格式
          * 记录（magic 0x0D001B00，v3/v2/v1 三级试探），命中即落内部库——一次性
          * 恢复现场设备升级时被 11-24 装载器删除弄丢的配置；落库成功后下次上电
-         * 双库装载不再失败，本函数不再被触发。写失败不阻塞启动：下次上电重试。 */
+         * Sector 11 装载不再失败，本函数不再被触发。写失败不阻塞启动：下次上电重试。 */
         app_flash_ldi_cfg_info_t w25_cfg;
         if (app_ldi_w25_migrate_try(&w25_cfg) &&
             app_ldi_int_cfg_save(&w25_cfg) == 0 &&
@@ -267,8 +267,8 @@ void ldi_ctx_init(ldi_ctx_t *self)
             _id_mirror_heal(self, &mir, mir_valid);
         } else {
             if (mir_valid) {
-                /* 镜像救援：双库记录丢失但 Sector1 身份镜像仍存 → 用镜像真值恢复
-                 * 身份并重建双库记录。旧代码此分支严禁写记录（cfg 里身份是占位值，
+                /* 镜像救援：Sector 11 记录丢失但 Sector1 身份镜像仍存 → 用镜像真值恢复
+                 * 身份并重建 Sector 11 记录。旧代码此分支严禁写记录（cfg 里身份是占位值，
                  * 写回会用零值毁掉唯一副本）；镜像提供的是真值，落库安全。 */
                 memcpy(self->cfg.lane_hex, mir.lane_hex, sizeof(self->cfg.lane_hex));
                 memcpy(self->cfg.cert, mir.cert, sizeof(self->cfg.cert));
@@ -277,7 +277,7 @@ void ldi_ctx_init(ldi_ctx_t *self)
                 app_tcp_client_set_remote(self->cfg.host_ip, self->cfg.host_port);
                 (void)app_ldi_int_cfg_save(&self->cfg);
             } else {
-                /* 双库无有效记录且镜像不可用：host 取通道当前远端（编译期哨兵
+                /* Sector 11 无有效记录且镜像不可用：host 取通道当前远端（编译期哨兵
                  * 0.0.0.0:0，未配置不连；本分支不 set_remote），lane/cert 保持编译期初值。
                  * **此处严禁回写记录**：cfg 里的 host/lane/cert 此时都是占位值，写回会
                  * 用零值覆盖唯一副本、永久毁掉现场配置（唯一副本被零值覆盖 = 车道号/
@@ -356,8 +356,9 @@ void ldi_ctx_init(ldi_ctx_t *self)
          * 写入时网络负载低，风险可控；内部 Flash 擦除 1~2s 的 CPU 停顿不得出现
          * 在上电路径（追加写一个空槽不擦扇区，但仍是 Flash 编程）。 */
         if (mir_valid) {
-            /* 镜像救援：双库皆失但 Sector1 身份镜像仍存 → 恢复身份并重建双库记录。
-             * 网络字段保持出厂默认（Sector1 网络真源同样已失，等 0AH 重建）。 */
+            /* 镜像救援：Sector 11 记录丢失但 Sector1 身份镜像仍存 → 恢复身份并重建
+             * Sector 11 记录。网络字段保持出厂默认（Sector1 网络真源同样已失，等 0AH
+             * 重建）。 */
             memcpy(self->cfg.lane_hex, mir.lane_hex, sizeof(self->cfg.lane_hex));
             memcpy(self->cfg.cert, mir.cert, sizeof(self->cfg.cert));
             memcpy(self->cfg.host_ip, mir.host_ip, sizeof(self->cfg.host_ip));

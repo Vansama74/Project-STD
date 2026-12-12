@@ -508,7 +508,7 @@ void cmd_set_ip(channel_t *ch, void *data)
     }
     g_ldi.cfg_valid = true;
 
-    /* 两步持久化：先双库记录（LDI 完整配置），再板级网络配置 + 身份镜像（Sector1，
+    /* 两步持久化：先 Sector 11 记录（LDI 完整配置），再板级网络配置 + 身份镜像（Sector1，
      * 一次整扇区擦写）。任一失败即如实应答失败，不再静默回 00H。
      * 0AH 写 TCP 业务口（device_port），udp_port 保留现值（get 失败用出厂默认 20103）。
      * 镜像取 0AH 守卫后的 g_ldi.cfg 有效身份值（0AH 未带身份时 = 既有值，
@@ -614,7 +614,7 @@ static void cmd_set_config(channel_t *ch, void *data)
 
     if (result) {
         /* 身份已提前提交 RAM（见函数中部），此处只负责落盘：
-         * 校验通过即写双库记录，再刷 Sector1 身份镜像（0BH 只动身份/modules、
+         * 校验通过即写 Sector 11 记录，再刷 Sector1 身份镜像（0BH 只动身份/modules、
          * 网络不动 → 单独刷镜像；同值跳过不擦写）。失败仅影响持久化，不回滚 RAM。 */
         save_ret = app_ldi_int_cfg_save(&g_ldi.cfg);
         if (save_ret >= 0) {
