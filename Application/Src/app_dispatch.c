@@ -475,8 +475,14 @@ void frame_dispatch_task(void *argument)
                         if (actual == frame_len) {
                             msg->data_len = frame_len;
                             msg->ch       = (src_ch != nullptr) ? src_ch : ch;
-                            /* 队列满 → 丢帧（协议任务被卡住/过载）：丢弃本帧 */
-                            (void)osMessageQueuePut(g_dispatch.frame_queue[j], msg, 0, 0);
+                            /* 队列满 → 阻塞最多 10ms 让协议任务排空（背压），
+                             * 超时仍丢（协议任务卡死时的兜底）。0 超时会在
+                             * 一个 RX chunk 含多帧（治超一次过车 5~6 帧、
+                             * ETC 多行帧）时把第 4 帧起整串静默丢掉：分发任务
+                             * 与处理任务同为 Normal 且 put 不触发让出，只会
+                             * 看到"轴数残留在上一辆"（2026-12-10 台架复现）。 */
+                            (void)osMessageQueuePut(g_dispatch.frame_queue[j], msg, 0,
+                                                    pdMS_TO_TICKS(10));
                         } else {
                             /* 异常：读出字节数不匹配，丢弃已读部分 */
                             rb_skip(rb, actual, nullptr);

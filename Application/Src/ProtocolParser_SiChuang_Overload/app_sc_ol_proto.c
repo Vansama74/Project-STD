@@ -34,11 +34,18 @@ static osMessageQueueId_t s_sc_ol_queue;
  * 必须 ≥ SC_OL_FRAME_LEN_MAX，否则 250~255 长帧会被队列截断导致越界读） */
 #define SC_OL_PAYLOAD_MAX (SC_OL_FRAME_LEN_MAX) /* 255：覆盖 0x80 全屏长数据段（数据 ≤249） */
 #define SC_OL_MSG_SIZE    (sizeof(frame_msg_t) + SC_OL_PAYLOAD_MAX)
-#define SC_OL_QUEUE_DEPTH (3U)
+/* 深度 8：一次过车为 81~84 + 99(+98) 共 5~6 帧，且发送端/串口驱动可能在
+ * 一个 UART chunk 内一次交付整串。深度 3 时分发任务（与处理任务同为
+ * Normal、put 不触发让出）会一次性塞满队列并静默丢掉第 4 帧起的 84/99/98
+ * ——现场表现为"车牌重量对、轴数还是上一辆"（2026-12-10 台架 COM10 回放
+ * 复现：4 帧一次写 84 丢 5/6 轮，6 帧一次写尾部 3 帧丢 3/4 轮）。 */
+#define SC_OL_QUEUE_DEPTH (8U)
 /* 契约：payload 上限须 ≤ 串口 RB 容量（越限被 RB 截断，静默收错帧），
  * 详见 doc/08_协议模块接入规则/01_通用规则与模块骨架.md §4。 */
-static StaticQueue_t s_sc_ol_queue_cb;
-static uint8_t s_sc_ol_queue_buf[SC_OL_QUEUE_DEPTH * SC_OL_MSG_SIZE];
+/* 队列控制块/队列体落 CCM：8×263B=2104B，SRAM 余量仅数百 B，而队列只被
+ * CPU 访问（不经 DMA），与 GZ_OL/YN_OL 同口径；CCM 当前余约 9.98KB。 */
+[[gnu::section(".ccmram")]] static StaticQueue_t s_sc_ol_queue_cb;
+[[gnu::section(".ccmram")]] static uint8_t s_sc_ol_queue_buf[SC_OL_QUEUE_DEPTH * SC_OL_MSG_SIZE];
 static const osMessageQueueAttr_t s_sc_ol_queue_attr = {
     .name    = "sc_ol_queue",
     .cb_mem  = &s_sc_ol_queue_cb,

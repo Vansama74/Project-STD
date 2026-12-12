@@ -39,7 +39,7 @@ CompileFlags:
     - -fcallgraph-info*
     - -mthumb-interwork
   Compiler: C:\Users\yy\.eide\tools\gcc_arm\bin\arm-none-eabi-gcc.exe
-  CompilationDatabase: ./../build/Project_STD/Debug
+  CompilationDatabase: ./../build/Project_STD/Base
 Diagnostics:
   Suppress:
     - unused-includes
