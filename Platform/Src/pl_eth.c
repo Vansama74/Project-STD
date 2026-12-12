@@ -7,6 +7,7 @@
 #include "SEGGER_RTT.h" /* 临时根因诊断（定位后清理） */
 #include "lwip/tcpip.h"
 #include "lwip/netif.h"
+#include "lwip/etharp.h"
 #include "lwip/pbuf.h"
 #include "cmsis_os.h"
 #include "FreeRTOS.h"
@@ -130,10 +131,29 @@ static uint32_t s_wedge_rx_snapshot;       /**< 首次检出时的 last_rx_tick 
 static uint16_t s_wedge_first_reason;      /**< 首次检出的原因位（受控重启标记用，防恢复动作闪动丢原因） */
 static uint32_t s_last_rebuild_tick;       /**< 最近一次完整重建的 tick（重建限频） */
 
+/* 60s 零帧探测状态机（EthWdg 任务私有；转移见 eth_watchdog_task） */
+typedef enum {
+    ETH_NORX_ST_IDLE         = 0, /**< 空闲：监控 60s 零帧窗口 */
+    ETH_NORX_ST_WAIT_REBUILD = 1, /**< 已委托重建，等 eth_dma_recover 完成（rebuild_seq 前进） */
+    ETH_NORX_ST_PROBE        = 2, /**< 重建完成后已投递 ARP 探测，等待收帧窗口 */
+} eth_norx_state_t;
+static eth_norx_state_t s_norx_state;
+static uint32_t s_norx_ref_tick;        /**< 60s 窗口起点（最近收帧或主动清零时刻） */
+static uint32_t s_norx_probe_tick;      /**< 探测窗口起点（重建完成后才开始计时） */
+static uint32_t s_norx_probe_rx_snap;   /**< 探测窗口起点的 g_eth_last_rx_tick 快照 */
+static uint32_t s_norx_rebuild_seq_snap; /**< 委托重建时 s_eth_rebuild_seq 的基线 */
+static uint32_t s_norx_wait_tick;       /**< 进入 WAIT_REBUILD 的 tick（委托重建超时判据） */
+static uint32_t s_mem_starve_ms;        /**< MEM 堆探针连续失败累计（链路断开时清零） */
+static volatile uint8_t  s_norx_cb_done; /**< ARP 探测回调已在 tcpip 上下文执行 */
+static volatile uint8_t  s_norx_gw_ok;   /**< 回调判定网关有效且已发 ARP 请求 */
+static volatile uint32_t s_eth_rebuild_seq; /**< eth_dma_recover 完成计数（末尾 +1） */
+
 /* 重症时间线（裁决：5s 预算内恢复） */
 #define ETH_WEDGE_REBUILD_MS (2000U)       /**< 挂起持续 ≥2s：升级 SR 完整重建 */
 #define ETH_WEDGE_REBOOT_MS  (4000U)       /**< 挂起持续 ≥4s：受控整机重启（+启动 ~1s ≈ 5s 恢复） */
 #define ETH_REBUILD_MIN_INTERVAL_MS (1000U) /**< 两次完整重建的最小间隔：防"重建→IRQ 再触发→重建"自持循环 */
+#define ETH_NORX_WAIT_REBUILD_MAX_MS (10000U) /**< 委托重建最长等待：超时视为 EthIf 未执行，按受控重启处理 */
+#define ETH_NORX_PROBE_WAIT_MS  (5000U)    /**< 60s 零帧重建后向网关 ARP 探测的等待窗口 */
 
 /* 重症重启标记：RTC 备份寄存器（VBAT 域，复位不丢）。
  * 占用约定：DR0 = Recovery 强制升级、DR1 = Bootloader 崩溃计数
@@ -158,8 +178,8 @@ static uint32_t s_last_rebuild_tick;       /**< 最近一次完整重建的 tick
 #define ETH_WEDGE_RX_CLOSING (1U << 7)  /**< RPS=4 关闭描述符卡死（无帧完成>2s） */
 #define ETH_WEDGE_REBOOT     (1U << 8)  /**< 本次记录来自重症受控重启（RTC 标记回读） */
 #define ETH_WEDGE_RX_STOPPED (1U << 9)  /**< RX 进程停止（RPS=0）且 ≥2 次轮询无新帧：僵尸态 */
-#define ETH_WEDGE_POOL_STARVE (1U << 10) /**< lwIP PBUF_POOL 持续枯竭 ≥5s：发送路径饿死（DMA 判据全盲的死法） */
-#define ETH_WEDGE_NO_RX_TIMEOUT (1U << 11) /**< 首次链接后持续 60s 零帧完成：网络停摆总兜底（半死不活盲区） */
+#define ETH_WEDGE_MEM_STARVE (1U << 10) /**< lwIP MEM 堆连续 5s 分配不到满 MSS 段的 PBUF_RAM：发送路径饿死 */
+#define ETH_WEDGE_NO_RX_TIMEOUT (1U << 11) /**< 首次链接后持续 60s 零帧完成：网络停摆总兜底（先重建+网关探测） */
 
 typedef struct {
     uint32_t tick;          /**< RTOS tick（ms，/1000 = RunningTime 秒） */
@@ -222,6 +242,56 @@ static void eth_wedge_consume_reboot_mark(void)
     /* 消费后清除，避免下次正常重启误记 */
     pl_rtc_bkup_write(h, ETH_WEDGE_RTC_MARK_REG, 0U);
     pl_rtc_bkup_write(h, ETH_WEDGE_RTC_DMASR_REG, 0U);
+}
+
+/**
+ * @brief 重症受控重启：原因写 RTC 备份寄存器后整机复位；DR6 超限转降级
+ *
+ * 受控重启路径唯一入口：挂起持续 >=ETH_WEDGE_REBOOT_MS 的常规链与
+ * 60s 零帧探测失败链共用。连续重启 >=ETH_WEDGE_MAX_REBOOTS 次后置降级
+ * 标志，不再整机重启（留在轻量恢复循环，设备可诊断）。
+ */
+static void eth_wedge_try_reboot(uint16_t reason, uint32_t dmasr, uint32_t now_t)
+{
+    if (s_eth_degraded != 0U) {
+        return;
+    }
+    pl_rtc_handle_t h = pl_rtc_get_handle();
+    uint32_t cnt = pl_rtc_bkup_read(h, ETH_WEDGE_RTC_CNT_REG);
+    if (cnt >= ETH_WEDGE_MAX_REBOOTS) {
+        s_eth_degraded = 1U;
+        SEGGER_RTT_printf(0, "D t=%u cnt=%u r=%04X\n",
+                (unsigned)now_t, (unsigned)cnt, (unsigned)reason);
+    } else {
+        pl_rtc_bkup_write(h, ETH_WEDGE_RTC_CNT_REG, cnt + 1U);
+        eth_wedge_mark_reboot(reason, dmasr);
+        pl_system_reset();
+        /* 不复返 */
+    }
+}
+
+/** @brief 是否同网段：a、b 按 mask 取网络号比较 */
+static bool eth_ip4_same_subnet(const ip4_addr_t *a, const ip4_addr_t *b, const ip4_addr_t *mask)
+{
+    return ((a->addr & mask->addr) == (b->addr & mask->addr));
+}
+
+/** @brief tcpip 上下文：判定网关有效则发 ARP 请求并置探测结果标志
+ *
+ * 由 EthWdg 经 tcpip_try_callback 投递。只在 tcpip 上下文读 netif 地址，
+ * 避免与 netif_set_addr 并发。cb_done 最后置位：EthWdg 先看 cb_done
+ * 再看 gw_ok，读到 cb_done=1 时 gw_ok 已定。
+ */
+static void eth_norx_probe_arp_cb(void *ctx)
+{
+    struct netif *netif = (struct netif *)ctx;
+    const ip4_addr_t *gw = netif_ip4_gw(netif);
+    if (!ip4_addr_isany(gw)
+            && eth_ip4_same_subnet(netif_ip4_addr(netif), gw, netif_ip4_netmask(netif))) {
+        etharp_request(netif, gw);
+        s_norx_gw_ok = 1U;
+    }
+    s_norx_cb_done = 1U;
 }
 
 /** @brief 是否存在"未读帧"描述符：OWN=0、未挂缓冲、DESC0 含帧标志/长度 */
@@ -575,6 +645,12 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
             break;
         }
         if ((HAL_ETH_GetError(&heth) & HAL_ETH_ERROR_BUSY) == 0U) {
+            /* HAL_ETH_Transmit_IT 未接收该包（gState 非 STARTED 等）：只释放
+             * 上面 pbuf_ref 加的引用。ETH_Prepare_Tx_Descriptors 仅在完全
+             * 成功后写 PacketAddress（stm32f4xx_hal_eth.c:3259），其失败
+             * 分支（3138/3194 的 BUSY）都在写入之前返回，故本包没有
+             * PacketAddress 条目；更早的同指针在途条目各持自己的引用，
+             * 不受本次 free 影响。 */
             pbuf_free(p);
             return ERR_IF;
         }
@@ -583,6 +659,7 @@ static err_t low_level_output(struct netif *netif, struct pbuf *p)
         (void)HAL_ETH_ReleaseTxPacket(&heth);
         g_eth_tx_busy_retries++;
         if (++tries >= 3U) {
+            /* 3 次 BUSY：包从未入环（PacketAddress 未写），释放本包引用 */
             pbuf_free(p);
             g_eth_tx_drops++;
             return ERR_BUF;
@@ -620,7 +697,15 @@ static struct pbuf *low_level_input(struct netif *netif)
  *      → 调用 HAL_ETH_GetRxDataBuffer 重建描述符
  */
 /**
- * @brief  重启 ETH DMA（仅任务上下文调用）
+ * @brief  重启 ETH DMA（仅任务上下文调用，且调用者不得持有核心锁）
+ *
+ * 锁序（全局统一）：LwIP 核心锁 → ETH_CTRL_LOCK → RX_POOL_LOCK。
+ * 本函数从入口持核心锁并贯穿 Stop/SR/描述符环重置/PacketAddress 摘取，
+ * 与 tcpip 线程发送路径（核心锁下执行 HAL Release/Transmit）互斥，
+ * 保证在途 TX pbuf 回收不遗漏、环重置不与发送竞争；释放顺序反向：
+ * 先 ETH_CTRL_UNLOCK，再在核心锁内 pbuf_free 摘下的在途包，最后
+ * UNLOCK_TCPIP_CORE。核心锁不可重入，故调用者必须是任务上下文且
+ * 不持有核心锁（当前唯一调用者 ethernetif_input 是独立 EthIf 线程）。
  *
  * HAL 在 Fatal Bus Error 分支把 gState 置 HAL_ETH_STATE_ERROR 并关闭
  * NISE/AISE，而 HAL_ETH_Stop_IT 只接受 STARTED ⇒ 先把状态退回 STARTED
@@ -630,9 +715,11 @@ static struct pbuf *low_level_input(struct netif *netif)
  */
 static void eth_dma_recover(void)
 {
-    /* 全程持 ETH 控制锁：与链路线程/看门狗轻量恢复的 Stop/Start/SR 写串行，
-     * 防止并发撕裂 DMA 状态机。锁内另取 RX_POOL 锁回收池缓冲，
-     * 锁顺序 ETH_CTRL → RX_POOL 固定。 */
+    struct pbuf *tx_pending[ETH_TX_DESC_CNT]; /**< 重建中摘下的在途 TX pbuf（核心锁内释放） */
+    uint32_t tx_pending_n = 0U;
+
+    /* 核心锁在外、ETH_CTRL 在内（全局锁序，见函数头） */
+    LOCK_TCPIP_CORE();
     ETH_CTRL_LOCK();
     if (heth.gState == HAL_ETH_STATE_ERROR) {
         heth.gState = HAL_ETH_STATE_STARTED;
@@ -683,8 +770,9 @@ static void eth_dma_recover(void)
     heth.RxDescList.pRxEnd   = NULL;
     /* TX 侧恢复：SR 后 TX 环残留 OWN 位与在途 pbuf，DMA 重启后 TX 进程
      * 悬挂（TPS=6）、设备收帧不应答。环全量重初始化（对齐 HAL_ETH_Init
-     * 的 ETH_DMATxDescListInit）；与 tcpip 线程发送路径经 ETH_CTRL_LOCK
-     * 串行，此处环写安全（IRQ 已由 Stop_IT 关闭）。 */
+     * 的 ETH_DMATxDescListInit）；与 tcpip 线程发送路径经 LwIP 核心锁
+     * 互斥（ETH_CTRL_LOCK 只与链路线程、看门狗轻量恢复互斥），此处环写
+     * 安全（IRQ 已由 Stop_IT 关闭）。 */
     for (uint32_t i = 0U; i < ETH_TX_DESC_CNT; i++) {
         ETH_DMADescTypeDef *dmatxdesc = heth.Init.TxDesc + i;
         WRITE_REG(dmatxdesc->DESC0, 0x0U);
@@ -698,10 +786,16 @@ static void eth_dma_recover(void)
             WRITE_REG(dmatxdesc->DESC3, (uint32_t)(heth.Init.TxDesc));
         }
         SET_BIT(dmatxdesc->DESC0, ETH_DMATXDESC_CHECKSUMTCPUDPICMPFULL);
-        /* PacketAddress[i] 只置 NULL、不 pbuf_free——未被 ReleaseTxPacket
-         * 行走到的历史条目可能是已释放的悬垂指针，无条件 free 会双重释放
-         * 损坏 lwIP 池链表。在途 pbuf 的泄漏（每次重建最多 1 包）
-         * 由受控重启路径兜底。 */
+        /* 在途 TX pbuf：锁内只摘指针并置 NULL，出锁后在核心锁内统一
+         * pbuf_free（见函数末尾）。不变量：PacketAddress 非 NULL ⇔ 在途且
+         * 持有一个 pbuf 引用——HAL_ETH_ReleaseTxPacket 先调 TxFreeCallback
+         * 再置 NULL（stm32f4xx_hal_eth.c:1516/1520），因此每条非 NULL 条目
+         * 都恰好持有一个引用，可安全释放一次。旧实现只置 NULL 会泄漏该
+         * 引用（每次重建最多 ETH_TX_DESC_CNT 包）。 */
+        struct pbuf *pkt = (struct pbuf *)heth.TxDescList.PacketAddress[i];
+        if (pkt != NULL) {
+            tx_pending[tx_pending_n++] = pkt;
+        }
         heth.TxDescList.PacketAddress[i] = NULL;
     }
     heth.TxDescList.CurTxDesc           = 0U;
@@ -730,6 +824,17 @@ static void eth_dma_recover(void)
         WRITE_REG(heth.Instance->DMATPDR, 0U);
     }
     ETH_CTRL_UNLOCK();
+
+    /* 释放重建前仍在途的 TX pbuf：TX 环已重置，HAL 不会再对这些条目调用
+     * TxFreeCallback，不释放则其引用永久泄漏。放在 ETH_CTRL_UNLOCK 之后、
+     * UNLOCK_TCPIP_CORE 之前：保持核心锁 → ETH_CTRL 的锁序，不反向嵌套。 */
+    for (uint32_t i = 0U; i < tx_pending_n; i++) {
+        pbuf_free(tx_pending[i]);
+    }
+    UNLOCK_TCPIP_CORE();
+
+    /* 重建完成计数：60s 零帧探测据此确认重建已完成后再发 ARP 请求 */
+    s_eth_rebuild_seq++;
 }
 
 /**
@@ -765,6 +870,15 @@ static void eth_watchdog_task(void *argument)
          * 链路状态由 ethernet_link_thread 全权管理。 */
         struct netif *nif_lk = netif_default;
         if ((nif_lk == NULL) || !netif_is_link_up(nif_lk)) {
+            /* 链路断开：复位 60s 探测状态机与 MEM 探针计时。否则探测窗口
+             * 中断线，恢复后第一轮会把断线期算进窗口直接判超时重启；
+             * 空闲态断线超过 60s，恢复后也会立刻委托重建。断线期间不做
+             * MEM 探针，恢复后重新累计 5s。 */
+            s_norx_state    = ETH_NORX_ST_IDLE;
+            s_norx_ref_tick = osKernelGetTickCount();
+            s_norx_cb_done  = 0U;
+            s_norx_gw_ok    = 0U;
+            s_mem_starve_ms = 0U;
             continue;
         }
 
@@ -792,31 +906,113 @@ static void eth_watchdog_task(void *argument)
                 || (((dmasr & ETH_DMASR_TBUS) != 0U)
                     && (eth_tx_has_inflight() != 0U));
 
-        /* lwIP PBUF_POOL 饥饿判据（静默失联盲区补齐）：TCP 零窗口积压等场景把
-         * 池吃空后，一切发送（含 ARP 应答）拿不到缓冲——而 DMA 寄存器一切
-         * 正常，上面所有传统判据全盲。探针 = 零长度分配（仅占 1 个池缓冲、
-         * 用完即还），返回 NULL ⇔ 池空；与 tcpip 线程并发安全（memp 层自带
-         * 临界区）。池空持续 ≥5s 判网络楔死，走重建→受控重启链。 */
-        static uint32_t s_pbuf_starve_ms;
-        struct pbuf *probe = pbuf_alloc(PBUF_RAW, 0, PBUF_POOL);
+        /* lwIP MEM 堆饥饿判据（静默失联盲区补齐）：TCP 发送积压（PBUF_RAM
+         * 拷贝、未确认段重传）消耗的是 MEM_SIZE 堆而非 PBUF_POOL；堆耗尽或
+         * 碎片化到分配不到一个满 MSS 段后，一切发送（含 ARP 应答）拿不到
+         * 缓冲——而 DMA 寄存器一切正常，上面所有传统判据全盲。
+         * 探针 = 与 tcp_output 一个满 MSS 段同尺寸的 PBUF_RAM 分配
+         * （PBUF_TRANSPORT + TCP_MSS，走 mem_malloc，成功立即 pbuf_free），
+         * 返回 NULL ⇔ 分配不到一个满 MSS 段的连续块。与原探针同上下文
+         * （看门狗任务），与 tcpip 线程并发安全（mem 层自带
+         * SYS_LIGHTWEIGHT_PROT 临界区）。连续失败 ≥5s 判网络楔死，走
+         * 重建→受控重启链（处置同原池饥饿）。 */
+        struct pbuf *probe = pbuf_alloc(PBUF_TRANSPORT, TCP_MSS, PBUF_RAM);
         if (probe != NULL) {
             pbuf_free(probe);
-            s_pbuf_starve_ms = 0U;
+            s_mem_starve_ms = 0U;
         } else {
-            s_pbuf_starve_ms += 500U;
+            s_mem_starve_ms += 500U;
         }
-        uint32_t pool_starve = (s_pbuf_starve_ms >= 5000U);
+        uint32_t mem_starve = (s_mem_starve_ms >= 5000U);
 
         /* 零帧长超时判据（「半死不活」盲区总兜底）：首次链接建立（收到过任一
-         * 帧）后武装——健康运行的费显设备必有平台周期流量（0CH/搜索/心跳），
-         * 持续 60s 零帧完成 = 网络停摆（含 RPS=3 挂起 + 无未读帧 + 池锁存正常
-         * 等所有传统判据看不见的死法）。启动阶段（尚无流量）不武装，避免
-         * 上电误判。触发走标准楔死链（记录 + 2s 重建 + 4s 受控重启）。 */
+         * 帧）后武装——健康运行的费显设备必有平台周期流量（0CH/搜索/心跳）。
+         * 持续 60s 零帧完成是网络停摆候选，但平台掉线/网段安静也会零帧，
+         * 直接重启会清掉现场显示，故实现为三态小状态机（不阻塞监控任务）：
+         *   IDLE        ：监控 60s 窗口；到点委托 EthIf 线程重建（本任务不
+         *                 直接重建，见原注释）并记录 bit11，进 WAIT_REBUILD。
+         *   WAIT_REBUILD：等 eth_dma_recover 末尾的完成计数前进（重建完成
+         *                 后才发 ARP 才有意义），然后 tcpip_try_callback 投递
+         *                 网关探测，窗口此刻开始计时，进 PROBE；超过
+         *                 ETH_NORX_WAIT_REBUILD_MAX_MS 未完成则按受控重启
+         *                 处理（EthIf 未执行重建）。
+         *   PROBE       ：窗口内任一帧完成即健康回 IDLE；整窗零帧时：
+         *                 cb_done=1 且 gw_ok=0（无网关/网关不在本网段）→
+         *                 本轮只重建过，不重启；其它情况（网关有效但零帧，
+         *                 或回调根本没跑 = tcpip 卡死）→ 受控重启。
+         * 链路断开时三态统一复位为 IDLE、计时清零，恢复后重新开始窗口。
+         * 启动阶段（尚无流量）不武装，避免上电误判。 */
         static uint8_t s_no_rx_armed;
         if (g_eth_last_rx_tick != 0U) {
             s_no_rx_armed = 1U;
         }
-        uint32_t no_rx_timeout = (s_no_rx_armed != 0U) && (no_rx > 60000U);
+        uint32_t now_t = osKernelGetTickCount();
+        /* 60s 窗口起点跟随最近一次收帧前进（本机主动清零时置为 now_t） */
+        if ((int32_t)(g_eth_last_rx_tick - s_norx_ref_tick) > 0) {
+            s_norx_ref_tick = g_eth_last_rx_tick;
+        }
+        if (s_norx_state == ETH_NORX_ST_WAIT_REBUILD) {
+            if (s_eth_rebuild_seq != s_norx_rebuild_seq_snap) {
+                /* 转移 WAIT_REBUILD→PROBE：重建已完成，此刻投递 ARP 探测，
+                 * 探测窗口从重建完成后开始计时。投递失败也进 PROBE，
+                 * cb_done 保持 0（到期按"回调没跑"处理）。 */
+                s_norx_cb_done = 0U;
+                s_norx_gw_ok   = 0U;
+                (void)tcpip_try_callback(eth_norx_probe_arp_cb, nif_lk);
+                s_norx_probe_tick    = now_t;
+                s_norx_probe_rx_snap = g_eth_last_rx_tick;
+                s_norx_state         = ETH_NORX_ST_PROBE;
+            } else if ((now_t - s_norx_wait_tick) >= ETH_NORX_WAIT_REBUILD_MAX_MS) {
+                /* 转移 WAIT_REBUILD→IDLE（委托超时）：限时内 EthIf 仍未
+                 * 执行重建（线程卡死/被饿死），按受控重启处理（DR6 上限
+                 * 内；降级时不重启），窗口清零后从 IDLE 重新开始。 */
+                s_norx_state    = ETH_NORX_ST_IDLE;
+                s_norx_ref_tick = now_t;
+                eth_wedge_try_reboot(ETH_WEDGE_NO_RX_TIMEOUT, dmasr, now_t);
+            } else {
+                /* 委托可能被 EthIf 的 ETH_REBUILD_MIN_INTERVAL_MS 限频
+                 * 丢弃（标志被消费但未重建）：重新置位，下一次唤醒执行。
+                 * 重复置位不重复计数，限频仍由 EthIf 保证。 */
+                g_eth_dma_fault = 1U;
+                (void)osSemaphoreRelease(RxPktSemaphore);
+            }
+            /* 本轮 dmasr 是重建前快照：以上各分支都跳过后续判据，下一轮
+             * 用重建后的新状态重新评估。 */
+            continue;
+        }
+        if (s_norx_state == ETH_NORX_ST_PROBE) {
+            if (g_eth_last_rx_tick != s_norx_probe_rx_snap) {
+                /* 转移 PROBE→IDLE：窗口内收到任一帧（ARP 应答或平台流量），
+                 * 链路健康；重新开始 60s 计时，不重启。 */
+                s_norx_state    = ETH_NORX_ST_IDLE;
+                s_norx_ref_tick = now_t;
+            } else if ((now_t - s_norx_probe_tick) >= ETH_NORX_PROBE_WAIT_MS) {
+                /* 转移 PROBE→IDLE（探测窗口结束）：先清零窗口；只有
+                 * "网关无效"（cb_done=1 且 gw_ok=0）不重启，其余走受控
+                 * 重启（DR6 上限内；降级时不重启）。 */
+                s_norx_state    = ETH_NORX_ST_IDLE;
+                s_norx_ref_tick = now_t;
+                if ((s_norx_cb_done == 0U) || (s_norx_gw_ok != 0U)) {
+                    eth_wedge_try_reboot(ETH_WEDGE_NO_RX_TIMEOUT, dmasr, now_t);
+                }
+            }
+        } else if ((s_no_rx_armed != 0U)
+                && ((now_t - s_norx_ref_tick) > 60000U)) {
+            /* 转移 IDLE→WAIT_REBUILD：60s 零帧，委托 EthIf 线程重建
+             * （本任务直接重建曾引发崩溃重启循环，已回退），并记录原因位、
+             * 清掉上一轮探测结果。g_eth_rx_recoveries 计数留在委托点：
+             * EthIf 执行重建的路径不计数，故不会重复。 */
+            g_eth_dma_fault = 1U;
+            (void)osSemaphoreRelease(RxPktSemaphore);
+            g_eth_rx_recoveries++;
+            eth_wedge_record(ETH_WEDGE_NO_RX_TIMEOUT, dmasr);
+            s_norx_cb_done = 0U;
+            s_norx_gw_ok   = 0U;
+            s_norx_rebuild_seq_snap = s_eth_rebuild_seq;
+            s_norx_wait_tick = now_t;
+            s_norx_state   = ETH_NORX_ST_WAIT_REBUILD;
+            continue;
+        }
 
         /* ---- 临时诊断：每 60s 一行状态 + tcpip 线程心跳探针 ----
          * th 不涨 = tcpip 线程死；eh 不涨 = EthIf 线程死；nf 无 UP 位 =
@@ -848,7 +1044,7 @@ static void eth_watchdog_task(void *argument)
                     (unsigned)(nif != NULL ? nif->flags : 0U));
         }
 
-        if (g_eth_dma_fault == 0U && !rx_wedge && !tx_wedge && !pool_starve && !no_rx_timeout) {
+        if (g_eth_dma_fault == 0U && !rx_wedge && !tx_wedge && !mem_starve) {
             /* 健康满 10 分钟：清零连续重启计数（下次重症重新给 3 次机会） */
             static uint8_t s_cnt_cleared;
             if (s_cnt_cleared == 0U && osKernelGetTickCount() > 600000U) {
@@ -878,11 +1074,8 @@ static void eth_watchdog_task(void *argument)
         if (rx_stopped != 0U) {
             reason |= ETH_WEDGE_RX_STOPPED;
         }
-        if (pool_starve) {
-            reason |= ETH_WEDGE_POOL_STARVE;
-        }
-        if (no_rx_timeout) {
-            reason |= ETH_WEDGE_NO_RX_TIMEOUT;
+        if (mem_starve) {
+            reason |= ETH_WEDGE_MEM_STARVE;
         }
         if ((rps == 3U) && (eth_rx_has_unread() != 0U)) {
             reason |= ETH_WEDGE_RX_UNREAD;
@@ -917,7 +1110,6 @@ static void eth_watchdog_task(void *argument)
             g_eth_tx_wedges++;
         }
         /* 重症时间线：挂起 ≥2s 升级 SR 重建，≥4s 受控整机重启 */
-        uint32_t now_t = osKernelGetTickCount();
         if (s_wedge_since == 0U) {
             s_wedge_since = now_t;
             s_wedge_rx_snapshot = g_eth_last_rx_tick;
@@ -926,24 +1118,12 @@ static void eth_watchdog_task(void *argument)
             s_wedge_first_reason = reason;
         }
         uint32_t persist = now_t - s_wedge_since;
-        if (persist >= ETH_WEDGE_REBOOT_MS && s_eth_degraded == 0U) {
+        if (persist >= ETH_WEDGE_REBOOT_MS) {
             /* 重症兜底：原因写入 RTC 备份寄存器（复位不丢）后整机复位。
              * 启动时回读标记 → 事件环 + g_eth_reboot_recoveries。
              * 现场语义：可以死，但不能一直死（5s 预算内恢复）。
-             * 连续重启 ≥3 次仍异常 → 降级：不再整机重启（留在轻量恢复循环，
-             * 网络可能仍不可用，但设备保持在线可诊断，避免无限重启）。 */
-            pl_rtc_handle_t h = pl_rtc_get_handle();
-            uint32_t cnt = pl_rtc_bkup_read(h, ETH_WEDGE_RTC_CNT_REG);
-            if (cnt >= ETH_WEDGE_MAX_REBOOTS) {
-                s_eth_degraded = 1U;
-                SEGGER_RTT_printf(0, "D t=%u cnt=%u r=%04X\n",
-                        (unsigned)now_t, (unsigned)cnt, (unsigned)reason);
-            } else {
-                pl_rtc_bkup_write(h, ETH_WEDGE_RTC_CNT_REG, cnt + 1U);
-                eth_wedge_mark_reboot(s_wedge_first_reason, dmasr);
-                pl_system_reset();
-                /* 不复返 */
-            }
+             * 连续重启 ≥3 次仍异常 → 降级（见 eth_wedge_try_reboot）。 */
+            eth_wedge_try_reboot(s_wedge_first_reason, dmasr, now_t);
         }
         if (persist >= ETH_WEDGE_REBUILD_MS
                 || g_eth_dma_fault != 0U || rx_closing_stuck) {
@@ -1350,7 +1530,16 @@ void HAL_ETH_RxLinkCallback(void **pStart, void **pEnd, uint8_t *buff, uint16_t 
     }
 }
 
-/** @brief ETH HAL Tx 释放回调：发送完成后释放 pbuf */
+/** @brief ETH HAL Tx 释放回调：发送完成后释放 pbuf
+ *
+ * 调用上下文：HAL_ETH_ReleaseTxPacket（tcpip 线程，low_level_output 内）。
+ * HAL 在调用本回调**之后**才执行 PacketAddress[idx] = NULL
+ * （stm32f4xx_hal_eth.c:1516/1520），且回调只拿到 buff、拿不到下标，
+ * 因此本回调无法也不得清理 PacketAddress。
+ * 不变量：TxDescList.PacketAddress[i] 非 NULL ⇔ 该条目在途且持有一个
+ * pbuf 引用（本回调释放该引用）。HAL 之外释放 pbuf 的路径必须保证对应
+ * 条目已为 NULL，或该 pbuf 从未写入 PacketAddress。
+ */
 void HAL_ETH_TxFreeCallback(uint32_t *buff)
 {
     pbuf_free((struct pbuf *)buff);

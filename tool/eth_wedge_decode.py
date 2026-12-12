@@ -2,6 +2,8 @@
 """ETH 看门狗事件环解码器（配合 eth_wedge_dump.jlink 导出的 bin）。
 事件环条目 16B：{tick(4) dmasr(4) reason(1) alloc_status(1) pool_free(1) reserved(1) recoveries(4)}
 reason 位：0=RX挂起未读帧 1=RBUS 2=RPSS 3=TUS 4=TBUS有在途 5=池锁存ERROR 6=致命FBES
+          7=RPS=4关闭描述符卡死 8=重症重启回读 9=RX进程停止僵尸态
+          10=MEM堆饥饿(满MSS段PBUF_RAM探针) 11=60s零帧超时(网关探测/受控重启)
 用法：python eth_wedge_decode.py [ring.bin] [wr.bin]
 """
 import struct
@@ -23,6 +25,9 @@ REASON_NAMES = {
     1 << 6: "致命总线错误(FBES)",
     1 << 7: "RPS=4关闭描述符卡死(无帧完成>2s)",
     1 << 8: "重症受控整机重启(启动回读)",
+    1 << 9: "RX进程停止且连续轮询无新帧(僵尸态)",
+    1 << 10: "MEM堆连续5s分配不到满MSS段(PBUF_RAM探针)",
+    1 << 11: "60s零帧完成(重建+网关ARP探测后受控重启)",
 }
 
 def dmasr_bits(v):
