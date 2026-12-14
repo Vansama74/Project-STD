@@ -165,18 +165,24 @@ static int32_t _init(dev_storage_t *dev)
     if (!self->spi)
         return -1;
 
-    /* 复位（阻塞，无需RTOS） */
+    int32_t r;
+
+    /* 复位（阻塞，无需RTOS）；SPI 失败即中止初始化，不带着未确定的 Flash 状态继续 */
     uint8_t rst[2] = {W25Q_RESET_ENABLE, W25Q_RESET_DEVICE};
     _cs_low();
-    pl_spi_transmit(self->spi, rst, 2);
+    r = pl_spi_transmit(self->spi, rst, 2);
     _cs_high();
+    if (r != 0)
+        return -1;
     pl_delay_ms(10);
 
     /* JEDEC ID → 容量（阻塞全双工，无需RTOS） */
     uint8_t tx[4] = {W25Q_READ_JEDEC_ID, 0xFF, 0xFF, 0xFF}, rx[4] = {0};
     _cs_low();
-    pl_spi_transmit_receive(self->spi, tx, rx, 4);
+    r = pl_spi_transmit_receive(self->spi, tx, rx, 4);
     _cs_high();
+    if (r != 0)
+        return -1;
 
     self->device_id = (uint16_t)(rx[2] << 8) | rx[3]; /* Type|Capacity */
     dev->capacity   = _jedec_capacity(self->device_id);
@@ -185,8 +191,10 @@ static int32_t _init(dev_storage_t *dev)
     if (_addr_len(self) == 4) {
         uint8_t c4 = W25Q_ENTER_4BYTE;
         _cs_low();
-        pl_spi_transmit(self->spi, &c4, 1);
+        r = pl_spi_transmit(self->spi, &c4, 1);
         _cs_high();
+        if (r != 0)
+            return -1;
     }
     return 0;
 }
@@ -256,10 +264,13 @@ static int32_t _wait_busy(dev_w25qxx_t *self, uint32_t timeout_ms)
 {
     for (uint32_t t = 0; t < timeout_ms; t++) {
         _cs_low();
-        uint8_t cmd = W25Q_READ_STATUS1, st;
-        pl_spi_transmit(self->spi, &cmd, 1);
-        pl_spi_receive(self->spi, &st, 1);
+        uint8_t cmd = W25Q_READ_STATUS1, st = 0xFF;
+        int32_t r = pl_spi_transmit(self->spi, &cmd, 1);
+        if (r == 0)
+            r = pl_spi_receive(self->spi, &st, 1);
         _cs_high();
+        if (r != 0)
+            return -1; /* 状态读失败：无法判定忙碌，按失败上报 */
         if (!(st & 0x01)) return 0;
         osDelay(1);
     }
@@ -268,7 +279,8 @@ static int32_t _wait_busy(dev_w25qxx_t *self, uint32_t timeout_ms)
 
 static int32_t _write_page(dev_w25qxx_t *self, uint32_t addr, const uint8_t *buf, uint16_t len)
 {
-    _write_enable(self);
+    if (_write_enable(self) != 0)
+        return -1;
     uint8_t al = _addr_len(self);
     uint8_t cmd[5];
     cmd[0] = W25Q_PAGE_PROGRAM;
@@ -325,15 +337,17 @@ static int32_t _write(dev_storage_t *dev, uint32_t addr, const uint8_t *buf, uin
             }
 
         if (need) {
-            _write_enable(self);
+            if (_write_enable(self) != 0)
+                goto out;
             uint8_t eal = _addr_len(self);
             uint8_t ec[5];
             ec[0] = W25Q_SECTOR_ERASE;
             _put_addr(ec + 1, sa, self);
             _cs_low();
-            pl_spi_transmit(self->spi, ec, (uint16_t)(eal + 1));
+            int32_t er = pl_spi_transmit(self->spi, ec, (uint16_t)(eal + 1));
             _cs_high();
-            _wait_busy(self, 3000);
+            if (er != 0 || _wait_busy(self, 3000) != 0)
+                goto out;
             memset(sec, 0xFF, 4096);
         }
 
@@ -354,7 +368,10 @@ static int32_t _erase(dev_storage_t *dev, uint32_t addr, uint32_t len)
     dev_w25qxx_t *self = (dev_w25qxx_t *)dev;
 
     _w25_lock();
-    _write_enable(self);
+    if (_write_enable(self) != 0) {
+        _w25_unlock();
+        return -1;
+    }
     uint8_t al = _addr_len(self);
     uint8_t cmd[5];
     cmd[0] = W25Q_SECTOR_ERASE;

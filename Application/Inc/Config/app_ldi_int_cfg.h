@@ -8,7 +8,10 @@
  * ③ 保存 = 追加写第一个全 0xFF 空槽；512 槽写满时擦整扇区后写槽 0 并回读校验。
  *    **擦除 Sector 11 的 1~2s 期间掉电，库内记录全部丢失**：身份字段
  *    （lane/cert/host）由 Sector1 身份镜像救援，网络四项以 Sector1 为真源；
- *    modules 的 index/param/vendor 无第二副本，丢失后需平台重新下发；
+ *    modules 的 index/param/vendor 由 Sector1 空闲区 0x200 的第二副本
+ *    （app_board_net_cfg_ldi_modules_*，magic+CRC）救援，主记录落库成功后同步、
+ *    同值跳过（稳态 0 次擦写）。Sector1 副本本身被 Bootloader/Recovery 整扇区
+ *    重建清空时仍会丢失，需平台重新下发；
  * ④ 本模块只认魔数 0x4C444943；W25 上的旧格式记录（0x0D001B00）只由迁移垫片
  *    （app_ldi_w25_migrate）识别；W25 不参与本模块的保存与扫描。
  * 详见 doc/07_LDI与IAP配置解耦/02_decoupling_solutions.md §18

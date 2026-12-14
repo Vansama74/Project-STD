@@ -1,6 +1,7 @@
 #include "app_ldi.h"
 #include "FreeRTOS.h"
 #include "initcall.h"
+#include "main.h" /* RTC_BKP_DR13（Bootloader 配置重建标志） */
 
 #include "app_ldi_cmd.h"
 #include "app_vms_ctrl.h"
@@ -170,6 +171,64 @@ static void _id_mirror_heal(const ldi_ctx_t *self, const app_board_id_mirror_t *
                                              self->cfg.host_ip, self->cfg.host_port);
 }
 
+/** @brief 用持久化模块条目按编译期 device_type 键同步 index/param/vendor。
+ *  源可为 Sector 11 主记录或 Sector1 第二副本；count 超上限按上限截断。 */
+static void _apply_modules(ldi_ctx_t *self, uint8_t count,
+                           const app_flash_ldi_module_cfg_t *mods)
+{
+    if (mods == nullptr)
+        return;
+    if (count > APP_FLASH_LDI_MAX_MODULES)
+        count = APP_FLASH_LDI_MAX_MODULES;
+
+    for (uint8_t i = 0; i < self->cfg.module_count; i++) {
+        for (uint8_t j = 0; j < count; j++) {
+            if (mods[j].device_type == self->cfg.modules[i].device_type) {
+                self->cfg.modules[i].device_index = mods[j].device_index;
+                self->cfg.modules[i].param        = mods[j].param;
+                memcpy(self->cfg.modules[i].vendor, mods[j].vendor,
+                       sizeof(self->cfg.modules[i].vendor));
+                break;
+            }
+        }
+    }
+}
+
+/* Bootloader Core/Src/main.c 条件 C/D 重建 Sector1 时写入 RTC DR13 的标记：
+ *   0x43464701 = magic 匹配但 config_crc 坏（半写态）重建；
+ *   0x43464702 = 空扇区重建（出厂 .200/24/.1）。
+ * 两者都表示 Sector1 刚被写成出厂默认。主固件若发现 Sector 11 记录仍有现场网络，
+ * 用其覆盖本次重建，避免「配置写入中途掉电 → 设备落到默认网段」。处理完即清零。 */
+#define LDI_CFG_REBUILT_HALF_WRITE (0x43464701U)
+#define LDI_CFG_REBUILT_EMPTY      (0x43464702U)
+
+static void _handle_cfg_rebuilt(uint32_t flags, const app_flash_ldi_cfg_info_t *flash_cfg,
+                                bool flash_valid)
+{
+    if (flags != LDI_CFG_REBUILT_HALF_WRITE && flags != LDI_CFG_REBUILT_EMPTY)
+        return;
+
+    bool net_usable = flash_valid &&
+        (flash_cfg->device_ip[0] | flash_cfg->device_ip[1] |
+         flash_cfg->device_ip[2] | flash_cfg->device_ip[3]) != 0U &&
+        flash_cfg->device_port > 0U && flash_cfg->device_port <= 65535U;
+
+    if (net_usable) {
+        /* udp_port（CQ）无现场副本，保留 Bootloader 重建值（出厂 20103）；
+         * 身份镜像原样带回（合规则同值跳过）。 */
+        app_board_net_cfg_t cur;
+        uint32_t udp_port = (app_board_net_cfg_get(&cur) == 0) ? cur.udp_port : 20103U;
+        app_board_id_mirror_t m;
+        (void)app_board_net_cfg_update_ex(flash_cfg->device_ip, flash_cfg->netmask,
+                                          flash_cfg->gateway, flash_cfg->device_port,
+                                          udp_port,
+                                          app_board_net_cfg_id_mirror_get(&m) ? &m : NULL);
+    }
+
+    /* 无论是否有可恢复现场配置都清零，避免标志跨多次上电陈旧 */
+    pl_rtc_bkup_write(pl_rtc_get_handle(), RTC_BKP_DR13, 0U);
+}
+
 /**
  * @brief  LDI 上下文装载：Sector1 真源裁定 + Sector 11 配置日志自愈。
  *
@@ -185,26 +244,54 @@ void ldi_ctx_init(ldi_ctx_t *self)
     app_flash_ldi_cfg_info_t flash_cfg = {0};
     bool flash_valid                   = false;
 
+    /* ---- 身份镜像先读（Sector1 偏移 0x100 的第二副本；magic+version+CRC 校验） ----
+     * 先于迁移垫片读取：镜像是最新身份真值，垫片只补 modules 与网络字段，
+     * lane/cert/host/port 一律以镜像为准（见下方垫片块）。 */
+    app_board_id_mirror_t mir;
+    bool mir_valid = app_board_net_cfg_id_mirror_get(&mir);
+
+    /* ---- 迁移完成标记（Sector1 空闲区 0x140）：一次性语义 ----
+     * 标记存在 = 本机已完成 W25 旧记录迁移，此后即使 Sector 11 记录被清空也不再
+     * 读 W25（W25 旧记录是迁移前的陈旧快照，重读会把现场配置回滚）。标记不随
+     * Sector 11 擦除丢失；仅被 Bootloader/Recovery 整扇区重建清掉，届时若 Sector 11
+     * 记录有效会由本函数末尾重新置位。 */
+    bool migrated = app_board_net_cfg_ldi_migrate_done();
+
     if (app_ldi_int_cfg_load(&flash_cfg) && _flash_cfg_sane(&flash_cfg)) {
         flash_valid = true;
     }
 
-    if (!flash_valid) {
-        /* ---- 迁移垫片（doc/07 §18.4）：Sector 11 无有效记录时，只读扫 W25 旧格式
-         * 记录（magic 0x0D001B00，v3/v2/v1 三级试探），命中即落内部库——一次性
-         * 恢复现场设备升级时被 11-24 装载器删除弄丢的配置；落库成功后下次上电
-         * Sector 11 装载不再失败，本函数不再被触发。写失败不阻塞启动：下次上电重试。 */
+    if (!flash_valid && !migrated) {
+        /* ---- 迁移垫片（doc/07 §18.4）：Sector 11 无有效记录且未迁移过时，只读扫
+         * W25 旧格式记录（magic 0x0D001B00，v3/v2/v1 三级试探），命中即落内部库。
+         * 垫片只提供 modules 与网络字段；身份（lane/cert/host/port）以镜像为准：
+         * 镜像有效时覆盖掉 W25 带来的旧身份，防止随后 _id_mirror_heal 用旧身份
+         * 覆盖较新的镜像。镜像无效（升级前旧固件从未建镜像）时才采用 W25 身份，
+         * 否则现场身份会因垫片而永久丢失。 */
         app_flash_ldi_cfg_info_t w25_cfg;
-        if (app_ldi_w25_migrate_try(&w25_cfg) &&
-            app_ldi_int_cfg_save(&w25_cfg) == 0 &&
-            app_ldi_int_cfg_load(&flash_cfg) && _flash_cfg_sane(&flash_cfg)) {
-            flash_valid = true;
+        if (app_ldi_w25_migrate_try(&w25_cfg)) {
+            if (mir_valid) {
+                memcpy(w25_cfg.lane_hex, mir.lane_hex, sizeof(w25_cfg.lane_hex));
+                memcpy(w25_cfg.cert, mir.cert, sizeof(w25_cfg.cert));
+                memcpy(w25_cfg.host_ip, mir.host_ip, sizeof(w25_cfg.host_ip));
+                w25_cfg.host_port = mir.host_port;
+            }
+            if (app_ldi_int_cfg_save(&w25_cfg) == 0 &&
+                app_ldi_int_cfg_load(&flash_cfg) && _flash_cfg_sane(&flash_cfg)) {
+                flash_valid = true;
+            }
         }
     }
 
-    /* ---- 身份镜像读取（Sector1 偏移 0x100 的第二副本；magic+version+CRC 校验） ---- */
-    app_board_id_mirror_t mir;
-    bool mir_valid = app_board_net_cfg_id_mirror_get(&mir);
+    /* ---- modules 第二副本（Sector1 空闲区 0x200）：Sector 11 主记录无效时兜底 ---- */
+    uint8_t bc_count = 0;
+    app_flash_ldi_module_cfg_t bc_modules[APP_FLASH_LDI_MAX_MODULES] = {0};
+    bool bc_valid = app_board_net_cfg_ldi_modules_get(&bc_count, bc_modules);
+
+    /* ---- DR13 配置重建标志：Bootloader 刚把 Sector1 重建为出厂默认时，
+     * 用 Sector 11 记录的现场网络覆盖（处理完清零）。 ---- */
+    _handle_cfg_rebuilt(pl_rtc_bkup_read(pl_rtc_get_handle(), RTC_BKP_DR13), &flash_cfg,
+                        flash_valid);
 
     /* ---- 方案 X（doc/07 §12）：Sector1 为网络配置唯一真源，Sector 11 记录为恢复镜像 ----
      * Sector1 有效性判定：公开接口 app_board_net_cfg_get 做 magic+CRC 校验
@@ -241,17 +328,7 @@ void ldi_ctx_init(ldi_ctx_t *self)
 
             /* module: 以编译期 type 做键匹配，同步 index/param/vendor（P1-b：只同步 index
              * 会让 0BH 配的参数重启即丢） */
-            for (uint8_t i = 0; i < self->cfg.module_count; i++) {
-                for (uint8_t j = 0; j < flash_cfg.module_count; j++) {
-                    if (flash_cfg.modules[j].device_type == self->cfg.modules[i].device_type) {
-                        self->cfg.modules[i].device_index = flash_cfg.modules[j].device_index;
-                        self->cfg.modules[i].param        = flash_cfg.modules[j].param;
-                        memcpy(self->cfg.modules[i].vendor, flash_cfg.modules[j].vendor,
-                               sizeof(self->cfg.modules[i].vendor));
-                        break;
-                    }
-                }
-            }
+            _apply_modules(self, flash_cfg.module_count, flash_cfg.modules);
             app_tcp_client_set_remote(self->cfg.host_ip, self->cfg.host_port);
 
             /* 镜像自愈：Sector1 与记录的设备网络四项逐项比对，任一不一致 → 用当前 cfg
@@ -268,6 +345,9 @@ void ldi_ctx_init(ldi_ctx_t *self)
             /* 身份镜像自愈（doc/07 §18.3）：镜像缺失/损坏/陈旧 → 用记录身份刷新 */
             _id_mirror_heal(self, &mir, mir_valid);
         } else {
+            /* Sector 11 记录丢失：modules 从 Sector1 第二副本恢复（有则用） */
+            if (bc_valid)
+                _apply_modules(self, bc_count, bc_modules);
             if (mir_valid) {
                 /* 镜像救援：Sector 11 记录丢失但 Sector1 身份镜像仍存 → 用镜像真值恢复
                  * 身份并重建 Sector 11 记录。旧代码此分支严禁写记录（cfg 里身份是占位值，
@@ -309,17 +389,7 @@ void ldi_ctx_init(ldi_ctx_t *self)
         memcpy(self->cfg.cert, flash_cfg.cert, sizeof(self->cfg.cert));
 
         /* module: 以编译期 type 做键匹配，同步 index/param/vendor（P1-b） */
-        for (uint8_t i = 0; i < self->cfg.module_count; i++) {
-            for (uint8_t j = 0; j < flash_cfg.module_count; j++) {
-                if (flash_cfg.modules[j].device_type == self->cfg.modules[i].device_type) {
-                    self->cfg.modules[i].device_index = flash_cfg.modules[j].device_index;
-                    self->cfg.modules[i].param        = flash_cfg.modules[j].param;
-                    memcpy(self->cfg.modules[i].vendor, flash_cfg.modules[j].vendor,
-                           sizeof(self->cfg.modules[i].vendor));
-                    break;
-                }
-            }
-        }
+        _apply_modules(self, flash_cfg.module_count, flash_cfg.modules);
 
         /* TCP Client 远端应用；netif / TCP Server 口已移交
          * app_net_boot_apply 统一应用（职责解耦） */
@@ -354,6 +424,10 @@ void ldi_ctx_init(ldi_ctx_t *self)
         memcpy(self->cfg.host_ip, app_tcp_client_get_host_ip(), 4);
         self->cfg.host_port = app_tcp_client_get_host_port();
         self->cfg_valid = true;
+        /* Sector 11 记录丢失：modules 从 Sector1 第二副本恢复（有则用，仅 RAM；
+         * 是否有权回写记录仍由下方镜像分支决定） */
+        if (bc_valid)
+            _apply_modules(self, bc_count, bc_modules);
         /* 无镜像可用时本分支一律不写 Flash：配置由 0AH 命令在出厂配置阶段写入，
          * 写入时网络负载低，风险可控；内部 Flash 擦除 1~2s 的 CPU 停顿不得出现
          * 在上电路径（追加写一个空槽不擦扇区，但仍是 Flash 编程）。 */
@@ -368,6 +442,19 @@ void ldi_ctx_init(ldi_ctx_t *self)
             app_tcp_client_set_remote(self->cfg.host_ip, self->cfg.host_port);
             (void)app_ldi_int_cfg_save(&self->cfg);
         }
+    }
+
+    /* ---- 收尾：迁移标记 + modules 第二副本自愈 ----
+     * 1) Sector 11 已有有效记录且尚未置标记 → 置标记（一次性，此后不再读 W25）。
+     *    置标记要求 Sector1 系统记录有效；本函数分支 2 的回写通常已建立记录，
+     *    未建立时推迟到下次上电。
+     * 2) Sector 11 有效 → 确保 Sector1 模块副本与主记录一致（同值跳过：稳态
+     *    0 次擦写；副本缺失时补写，覆盖 Bootloader 整扇区重建清空的场景）。 */
+    if (flash_valid) {
+        if (!migrated)
+            (void)app_board_net_cfg_ldi_migrate_mark();
+        (void)app_board_net_cfg_ldi_modules_update(flash_cfg.module_count,
+                                                   flash_cfg.modules);
     }
 }
 

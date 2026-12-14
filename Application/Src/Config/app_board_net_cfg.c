@@ -132,15 +132,83 @@ static int32_t _write_mirror(const app_board_id_mirror_t *m)
     return dev_storage_write(_storage(), APP_BOARD_ID_MIRROR_OFFSET, (uint8_t *)m, sizeof(*m));
 }
 
-/**
- * @brief Sector1 统一读-改-写：擦整扇区 → 系统记录 →（可选）镜像
- *
- * 所有 Sector1 擦写路径必须经此函数：任一路径漏带镜像都会把镜像抹成擦除态
- * （擦除是整 16KB 扇区的），镜像的双副本价值即被破坏。镜像参数为 NULL 表示
- * 该路径不拥有身份数据，镜像区域留白，由 ldi_ctx_init 上电自愈补写。
- */
-static int32_t _rmw(const app_board_sys_info_t *info, const app_board_id_mirror_t *mirror)
+/* ================================================================
+ *  Sector1 空闲区扩展记录：迁移标记 / LDI 模块第二副本
+ * ================================================================ */
+
+static void _marker_read_raw(app_board_ldi_migrate_marker_t *out)
 {
+    memcpy(out, (const void *)(ADDR_CONFIG_SECTOR + APP_BOARD_LDI_MIGRATE_OFFSET), sizeof(*out));
+}
+
+static bool _marker_valid(const app_board_ldi_migrate_marker_t *m)
+{
+    if (m->magic != APP_BOARD_LDI_MIGRATE_MAGIC)
+        return false;
+    if (m->version != APP_BOARD_LDI_MIGRATE_VERSION)
+        return false;
+
+    uint32_t crc = pl_crc32_calc(pl_crc_get_handle(), (const uint8_t *)m,
+                                 (uint32_t)offsetof(app_board_ldi_migrate_marker_t, crc32));
+    return m->crc32 == crc;
+}
+
+static int32_t _write_marker(const app_board_ldi_migrate_marker_t *m)
+{
+    return dev_storage_write(_storage(), APP_BOARD_LDI_MIGRATE_OFFSET, (uint8_t *)m, sizeof(*m));
+}
+
+static void _modules_read_raw(app_board_ldi_modules_t *out)
+{
+    memcpy(out, (const void *)(ADDR_CONFIG_SECTOR + APP_BOARD_LDI_MODULES_OFFSET), sizeof(*out));
+}
+
+static bool _modules_valid(const app_board_ldi_modules_t *m)
+{
+    if (m->magic != APP_BOARD_LDI_MODULES_MAGIC)
+        return false;
+    if (m->version != APP_BOARD_LDI_MODULES_VERSION)
+        return false;
+    if (m->module_count > APP_FLASH_LDI_MAX_MODULES)
+        return false;
+
+    uint32_t crc = pl_crc32_calc(pl_crc_get_handle(), (const uint8_t *)m,
+                                 (uint32_t)offsetof(app_board_ldi_modules_t, crc32));
+    return m->crc32 == crc;
+}
+
+static int32_t _write_modules(const app_board_ldi_modules_t *m)
+{
+    return dev_storage_write(_storage(), APP_BOARD_LDI_MODULES_OFFSET, (uint8_t *)m, sizeof(*m));
+}
+
+/**
+ * @brief Sector1 统一读-改-写：擦整扇区 → 系统记录 → 镜像 → 迁移标记 → 模块副本
+ *
+ * 所有 Sector1 擦写路径必须经此函数：任一路径漏带某块都会把它抹成擦除态
+ * （擦除是整 16KB 扇区的），第二副本价值即被破坏。
+ *  - mirror  == NULL：该路径不拥有身份数据，镜像留白，由 ldi_ctx_init 上电自愈；
+ *  - marker_new/modules_new == NULL：保留擦除前的合法旧值（无则留白）；
+ *    非 NULL：落本次新值。调用方一次至多提供一个新值。
+ */
+static int32_t _rmw_ex(const app_board_sys_info_t *info, const app_board_id_mirror_t *mirror,
+                       const app_board_ldi_migrate_marker_t *marker_new,
+                       const app_board_ldi_modules_t *modules_new)
+{
+    /* 擦除前快照旧副本：调用方未提供新值时原样带回 */
+    app_board_ldi_migrate_marker_t old_marker;
+    app_board_ldi_modules_t old_modules;
+    bool keep_marker = false;
+    bool keep_modules = false;
+    if (marker_new == NULL) {
+        _marker_read_raw(&old_marker);
+        keep_marker = _marker_valid(&old_marker);
+    }
+    if (modules_new == NULL) {
+        _modules_read_raw(&old_modules);
+        keep_modules = _modules_valid(&old_modules);
+    }
+
     int32_t ret = _erase();
     if (ret < 0)
         return ret;
@@ -152,7 +220,25 @@ static int32_t _rmw(const app_board_sys_info_t *info, const app_board_id_mirror_
         if (ret < 0)
             return ret;
     }
-    return 0;
+    if (marker_new != NULL) {
+        ret = _write_marker(marker_new);
+    } else if (keep_marker) {
+        ret = _write_marker(&old_marker);
+    }
+    if (ret < 0)
+        return ret;
+    if (modules_new != NULL) {
+        ret = _write_modules(modules_new);
+    } else if (keep_modules) {
+        ret = _write_modules(&old_modules);
+    }
+    /* dev_flash_int 成功时返回写入长度（正数），对外统一合同仍为 0 = 成功 */
+    return (ret < 0) ? ret : 0;
+}
+
+static int32_t _rmw(const app_board_sys_info_t *info, const app_board_id_mirror_t *mirror)
+{
+    return _rmw_ex(info, mirror, NULL, NULL);
 }
 
 /** @brief 现镜像读+校验；合法时输出真值（供保留路径用） */
@@ -380,4 +466,86 @@ int32_t app_board_net_cfg_id_mirror_update(const uint8_t lane[5], const uint8_t 
         return 0;
 
     return _rmw(&info, &mirror);
+}
+
+/* ================================================================
+ *  Sector1 空闲区扩展记录公开接口
+ * ================================================================ */
+
+bool app_board_net_cfg_ldi_migrate_done(void)
+{
+    app_board_ldi_migrate_marker_t m;
+    _marker_read_raw(&m);
+    return _marker_valid(&m);
+}
+
+int32_t app_board_net_cfg_ldi_migrate_mark(void)
+{
+    app_board_ldi_migrate_marker_t m;
+    _marker_read_raw(&m);
+    if (_marker_valid(&m))
+        return 0;
+
+    app_board_sys_info_t info;
+    app_board_net_cfg_read(&info);
+    /* 系统记录未建立时不为了标记凭空创建记录（Bootloader 仍会按空扇区重建），
+     * 待 Sector1 有效后的下一次上电再置位 */
+    if (!_is_valid(&info))
+        return -1;
+
+    memset(&m, 0, sizeof(m));
+    m.magic   = APP_BOARD_LDI_MIGRATE_MAGIC;
+    m.version = APP_BOARD_LDI_MIGRATE_VERSION;
+    m.crc32   = pl_crc32_calc(pl_crc_get_handle(), (const uint8_t *)&m,
+                              (uint32_t)offsetof(app_board_ldi_migrate_marker_t, crc32));
+
+    app_board_id_mirror_t preserved;
+    return _rmw_ex(&info, _mirror_preserve(&preserved) ? &preserved : NULL, &m, NULL);
+}
+
+bool app_board_net_cfg_ldi_modules_get(uint8_t *module_count,
+                                       app_flash_ldi_module_cfg_t *modules)
+{
+    if (module_count == NULL || modules == NULL)
+        return false;
+
+    app_board_ldi_modules_t m;
+    _modules_read_raw(&m);
+    if (!_modules_valid(&m))
+        return false;
+
+    *module_count = m.module_count;
+    memcpy(modules, m.modules, sizeof(m.modules));
+    return true;
+}
+
+int32_t app_board_net_cfg_ldi_modules_update(uint8_t module_count,
+                                             const app_flash_ldi_module_cfg_t *modules)
+{
+    if (modules == NULL || module_count > APP_FLASH_LDI_MAX_MODULES)
+        return -1;
+
+    app_board_ldi_modules_t m;
+    memset(&m, 0, sizeof(m));
+    m.magic        = APP_BOARD_LDI_MODULES_MAGIC;
+    m.version      = APP_BOARD_LDI_MODULES_VERSION;
+    m.module_count = module_count;
+    memcpy(m.modules, modules, (size_t)module_count * sizeof(m.modules[0]));
+    m.crc32 = pl_crc32_calc(pl_crc_get_handle(), (const uint8_t *)&m,
+                            (uint32_t)offsetof(app_board_ldi_modules_t, crc32));
+
+    /* 同值跳过：稳态 0 次擦写，仅模块内容变化时擦一次 */
+    app_board_ldi_modules_t cur;
+    _modules_read_raw(&cur);
+    if (_modules_valid(&cur) && memcmp(&cur, &m, sizeof(m)) == 0)
+        return 0;
+
+    app_board_sys_info_t info;
+    app_board_net_cfg_read(&info);
+    /* 系统记录未建立时暂缓（由 Sector 11 主记录承担），避免凭空创建不完整记录 */
+    if (!_is_valid(&info))
+        return 0;
+
+    app_board_id_mirror_t preserved;
+    return _rmw_ex(&info, _mirror_preserve(&preserved) ? &preserved : NULL, NULL, &m);
 }

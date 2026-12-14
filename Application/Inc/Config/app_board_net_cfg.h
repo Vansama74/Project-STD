@@ -20,6 +20,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "app_ldi_cfg.h" /* LDI 模块条目布局（Sector1 模块第二副本用） */
+
 /* ---- 地址与常量定义（Sector1 配置区，仅本模块持有） ---- */
 #define ADDR_CONFIG_SECTOR 0x08004000
 
@@ -91,6 +93,46 @@ __attribute__((aligned(4))) typedef struct {
     uint16_t reserved;    /**< 预留（保持 crc32 偏移 4 字节对齐） */
     uint32_t crc32;       /**< CRC32 覆盖 magic..reserved（不含自身） */
 } app_board_id_mirror_t;
+
+/* ---- Sector1 空闲区（偏移 >= 72B）扩展记录 ----
+ * Bootloader / Recovery 的 config_info.c 只读/写前 72B（sizeof(SysInfo_t)），
+ * 对以下区域不读不写；但它们配置自愈时整擦 16KB 扇区会连带清空这些记录，
+ * 由主固件上电按 Sector 11 记录重新派生。
+ *   - 0x100 身份镜像（36B，见上，端点 0x124）
+ *   - 0x140 迁移完成标记（12B，端点 0x14C）
+ *   - 0x200 LDI 模块第二副本（160B，端点 0x2A0）
+ * 三处均 4 字节对齐、互不重叠，且都在 16KB 扇区内。 */
+
+/* ---- 迁移完成标记（W25 迁移垫片一次性语义，doc/07 §18.4） ----
+ * 放在 Sector1 空闲区 0x140：不随 Sector 11 擦除丢失；独立 magic+CRC 自描述，
+ * 不挤占身份镜像的 version 字段（version 是严格相等的布局版本，编码标志位会让
+ * 旧镜像在升级中途被判无效）。 */
+#define APP_BOARD_LDI_MIGRATE_OFFSET (0x140U)
+#define APP_BOARD_LDI_MIGRATE_MAGIC (0x0D0D0A01U) /**< 独立魔数，不与 sys_info/镜像/LDI 记录混用 */
+#define APP_BOARD_LDI_MIGRATE_VERSION (1U)
+
+__attribute__((aligned(4))) typedef struct {
+    uint32_t magic;   /**< APP_BOARD_LDI_MIGRATE_MAGIC；0xFFFFFFFF = 未迁移 */
+    uint32_t version; /**< APP_BOARD_LDI_MIGRATE_VERSION */
+    uint32_t crc32;   /**< CRC32 覆盖 magic..version（8B，不含自身） */
+} app_board_ldi_migrate_marker_t;
+
+/* ---- LDI 模块配置第二副本（Sector1 空闲区 0x200） ----
+ * Sector 11 主记录被整扇区擦除（512 槽写满轮转）期间掉电会丢失全部记录；
+ * modules 的 index/param/vendor 无身份镜像覆盖，故在 Sector1 存一份带 magic+CRC
+ * 的副本。上电 Sector 11 无有效记录时由此恢复 modules。 */
+#define APP_BOARD_LDI_MODULES_OFFSET (0x200U)
+#define APP_BOARD_LDI_MODULES_MAGIC (0x0D0D0A02U) /**< 独立魔数 */
+#define APP_BOARD_LDI_MODULES_VERSION (1U)
+
+__attribute__((aligned(4))) typedef struct {
+    uint32_t magic;        /**< APP_BOARD_LDI_MODULES_MAGIC */
+    uint32_t version;      /**< APP_BOARD_LDI_MODULES_VERSION */
+    uint8_t module_count;  /**< 有效模块数（≤ APP_FLASH_LDI_MAX_MODULES） */
+    uint8_t reserved[3];   /**< 预留（保持 modules 起点 4 字节对齐） */
+    app_flash_ldi_module_cfg_t modules[APP_FLASH_LDI_MAX_MODULES]; /**< 模块条目 */
+    uint32_t crc32;        /**< CRC32 覆盖 magic..modules（156B，不含自身） */
+} app_board_ldi_modules_t;
 
 /**
  * @brief 读当前 Sector1 整记录（内存映射拷贝，无有效性判定）
@@ -192,3 +234,49 @@ int32_t app_board_net_cfg_id_mirror_update(const uint8_t lane[5], const uint8_t 
  *         其余为擦/写错误码）
  */
 int32_t app_board_net_cfg_fw_version_update(const char *version);
+
+/* ================================================================
+ *  Sector1 空闲区扩展记录（迁移标记 / LDI 模块第二副本）
+ * ================================================================ */
+
+/**
+ * @brief 迁移完成标记是否存在且合法
+ *
+ * @return true = W25 迁移垫片已完成过（此后上电不得再读 W25 旧记录）
+ */
+bool app_board_net_cfg_ldi_migrate_done(void);
+
+/**
+ * @brief 置迁移完成标记（幂等；已置则直接返回 0）
+ *
+ * 仅在 Sector1 系统记录有效时落标记（不为了标记凭空创建系统记录）；
+ * 标记丢失（Bootloader/Recovery 整扇区重建）后，主固件上电在 Sector 11 记录有效时
+ * 会重新置位。写入走统一读-改-写，保留系统记录、身份镜像与模块副本。
+ *
+ * @return 0 成功/已置；-1 系统记录无效（本上电暂不落）；<0 擦/写错误码
+ */
+int32_t app_board_net_cfg_ldi_migrate_mark(void);
+
+/**
+ * @brief 读 LDI 模块第二副本（magic+version+CRC 全过才算有效）
+ *
+ * @param module_count 输出模块数（≤ APP_FLASH_LDI_MAX_MODULES）
+ * @param modules      输出模块数组（容量至少 APP_FLASH_LDI_MAX_MODULES）
+ * @return true = 副本有效；false = 未写入/损坏
+ */
+bool app_board_net_cfg_ldi_modules_get(uint8_t *module_count,
+                                       app_flash_ldi_module_cfg_t *modules);
+
+/**
+ * @brief 更新 LDI 模块第二副本（与现副本一致时跳过擦写）
+ *
+ * 仅在 Sector1 系统记录有效时真正落盘（避免凭空创建不完整记录）；系统记录无效时
+ * 返回 0（由 Sector 11 主记录承担，待系统记录建立后下次保存/上电再补）。
+ * 写入走统一读-改-写：系统记录按现读原样带回，身份镜像原样保留。
+ *
+ * @param module_count 模块数（> APP_FLASH_LDI_MAX_MODULES 返回 -1）
+ * @param modules      模块数组（module_count 个有效）
+ * @return 0 成功（含同值跳过/系统记录未建立暂缓）；<0 参数非法或擦/写错误码
+ */
+int32_t app_board_net_cfg_ldi_modules_update(uint8_t module_count,
+                                             const app_flash_ldi_module_cfg_t *modules);

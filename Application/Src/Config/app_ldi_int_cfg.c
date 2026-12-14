@@ -13,6 +13,7 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "app_board_net_cfg.h"
 #include "dev_flash_int.h"
 #include "dev_storage.h"
 #include "initcall.h"
@@ -272,6 +273,11 @@ int32_t app_ldi_int_cfg_save(const app_flash_ldi_cfg_info_t *in)
         _save_leave();
         return -3;
     }
+
+    /* modules 第二副本（Sector1 空闲区 0x200）：主记录落库成功后同步，供 Sector 11
+     * 整扇区擦除窗口掉电后恢复 modules。同值跳过 → 稳态 0 次擦写；副本落盘为
+     * 最佳努力（主记录已成功，不因副本失败回滚返回值）。 */
+    (void)app_board_net_cfg_ldi_modules_update(in->module_count, in->modules);
 
     _save_leave();
     return 0;
