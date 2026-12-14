@@ -108,6 +108,7 @@ static const char *const names[RB_CNT_MAX] = {
 
 dispatch_ctx_t g_dispatch;           /**< 全局调度上下文 */
 osThreadId_t g_dispatch_task_handle; /**< 帧分发任务句柄（外部用于 Suspend/Resume） */
+volatile uint32_t g_dispatch_drop_count; /**< 推入协议队列失败（背压超时）丢帧数 */
 
 /* ================================================================
  *  工具函数
@@ -412,7 +413,8 @@ void frame_dispatch_task(void *argument)
                 }
             if (dup) continue;
 
-            /* 持锁跨整轮探测+读取，消除TOCTOU */
+            /* 持锁跨「探测 + 读取」单帧，消除 TOCTOU；帧投递在锁外
+             * （见本轮循环末尾），锁内不做任何可能阻塞的队列操作。 */
             rb_lock(rb);
             uint16_t avail = rb_avail(rb, nullptr);
 
@@ -430,6 +432,7 @@ void frame_dispatch_task(void *argument)
                 bool any_fake    = false; /* 有协议：明确不是我的帧 */
                 bool any_overrun = false; /* 有协议：frame_len 越界不可信 */
                 bool any_parsed  = false; /* 有协议：READY 读走或 SKIP 跳过 */
+                osMessageQueueId_t ready_q = NULL; /* 已读出的完整帧待投递目标队列 */
 
                 /* 按协议优先级顺序探测已注册协议 */
                 proto_mask_t inner_iter = g_dispatch.registered_mask;
@@ -475,14 +478,12 @@ void frame_dispatch_task(void *argument)
                         if (actual == frame_len) {
                             msg->data_len = frame_len;
                             msg->ch       = (src_ch != nullptr) ? src_ch : ch;
-                            /* 队列满 → 阻塞最多 10ms 让协议任务排空（背压），
-                             * 超时仍丢（协议任务卡死时的兜底）。0 超时会在
-                             * 一个 RX chunk 含多帧（治超一次过车 5~6 帧、
-                             * ETC 多行帧）时把第 4 帧起整串静默丢掉：分发任务
-                             * 与处理任务同为 Normal 且 put 不触发让出，只会
-                             * 看到"轴数残留在上一辆"（2026-12-10 台架复现）。 */
-                            (void)osMessageQueuePut(g_dispatch.frame_queue[j], msg, 0,
-                                                    pdMS_TO_TICKS(10));
+                            /* 帧已完整拷贝进 msg（rb_read 在上方）；投递动作
+                             * 留到出 RB 锁之后执行（见本轮循环末尾）。队列满
+                             * 时允许阻塞最多 10ms 背压，但绝不能持 RB 锁阻塞
+                             * ——否则该 RB 对应通道任务的 app_channel_dispatch
+                             * 会被卡住，断线/重连窗口内形成长尾。 */
+                            ready_q = g_dispatch.frame_queue[j];
                         } else {
                             /* 异常：读出字节数不匹配，丢弃已读部分 */
                             rb_skip(rb, actual, nullptr);
@@ -560,6 +561,17 @@ void frame_dispatch_task(void *argument)
                 } else {
                     s_wait_active[wait_slot] = false; /* 有帧被消费，重置预算 */
                 }
+
+                /* 完整帧投递移到 RB 锁外：msg 已由上方 rb_read 拷贝完整帧，
+                 * put 在锁内阻塞（≤10ms 背压）会卡住同一 RB 的通道写入。
+                 * 投递完成后重新取锁并刷新 avail，继续处理本 RB 的下一帧。 */
+                if (ready_q != NULL) {
+                    rb_unlock(rb);
+                    if (osMessageQueuePut(ready_q, msg, 0, pdMS_TO_TICKS(10)) != osOK)
+                        g_dispatch_drop_count++;
+                    rb_lock(rb);
+                    avail = rb_avail(rb, nullptr);
+                }
             }
             rb_unlock(rb);
         }
@@ -581,13 +593,18 @@ void frame_dispatch_task(void *argument)
 
 int32_t channel_send(channel_t *ch, uint8_t *data, uint16_t len)
 {
-    if (ch == nullptr || ch->ops == nullptr)
+    if (ch == nullptr)
+        return -1;
+    /* ops 只读一次到本地：teardown 在另一线程把 ch->ops 置 NULL，重复
+     * 解引用 ch->ops 存在「检查通过后被置空」的窗口。ops 指向静态只读
+     * 虚表（tcp_ch_ops / udp_ch_ops 等），捕获非空后调用是安全的；
+     * 连接对象（conn）的失效窗口由各 send 实现内部（tx 锁内判空）兜底。 */
+    const ch_ops_t *ops = ch->ops;
+    if (ops == nullptr || ops->send == nullptr)
         return -1;
     if (app_channel_get(ch->ch_id) != ch)
         return -1;
-    if (ch->ops->send == nullptr)
-        return -1;
-    return ch->ops->send(ch, data, len);
+    return ops->send(ch, data, len);
 }
 
 /* ================================================================

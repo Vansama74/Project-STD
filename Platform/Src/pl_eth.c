@@ -84,6 +84,23 @@ static osMutexId_t s_eth_ctrl_mtx;
             (void)osMutexRelease(s_eth_ctrl_mtx);                         \
     } while (0)
 
+/* 互斥量创建（有限重试 + 硬错兜底）。RX 池/DMA 控制退化为无锁的后果比停机
+ * 更糟：memp 自由链表被并发 alloc/free 损坏、HAL Stop/Start 撕裂状态机，
+ * 都是不可恢复的永久故障。故不再静默返回 NULL，重试耗尽即 configASSERT。 */
+#define ETH_MUTEX_CREATE_RETRIES (3U)
+static osMutexId_t eth_mutex_create_checked(const osMutexAttr_t *attr)
+{
+    osMutexId_t m = NULL;
+    for (uint32_t i = 0U; i < ETH_MUTEX_CREATE_RETRIES; i++) {
+        m = osMutexNew(attr);
+        if (m != nullptr)
+            return m;
+        osDelay(20);
+    }
+    configASSERT(m != nullptr);
+    return m;
+}
+
 /* ---- 变量定义 ---- */
 static uint8_t RxAllocStatus;                           /**< Rx 缓冲区分配状态 */
 
@@ -456,7 +473,7 @@ static void low_level_init(struct netif *netif)
             .name      = "rx_pool_mtx",
             .attr_bits = osMutexPrioInherit,
         };
-        s_rx_pool_mtx = osMutexNew(&rx_pool_mtx_attr);
+        s_rx_pool_mtx = eth_mutex_create_checked(&rx_pool_mtx_attr);
     }
 
     /* ETH DMA 控制互斥量：须在任何 Stop/Start 调用（含下方启动分支）之前创建 */
@@ -465,7 +482,7 @@ static void low_level_init(struct netif *netif)
             .name      = "eth_ctrl_mtx",
             .attr_bits = osMutexPrioInherit,
         };
-        s_eth_ctrl_mtx = osMutexNew(&eth_ctrl_mtx_attr);
+        s_eth_ctrl_mtx = eth_mutex_create_checked(&eth_ctrl_mtx_attr);
     }
 
 #if LWIP_ARP || LWIP_ETHERNET
@@ -839,6 +856,8 @@ static void eth_dma_recover(void)
 static void eth_watchdog_task(void *argument)
 {
     (void)argument;
+    /* RPS=0 连续轮询计数（本任务私有；链路断开时必须清零，见下） */
+    static uint32_t s_rx0_polls;
     /* 首次运行（调度器已启动、外设已初始化）：消费上次重症重启的 RTC 标记 */
     eth_wedge_consume_reboot_mark();
     for (;;) {
@@ -855,12 +874,19 @@ static void eth_watchdog_task(void *argument)
             /* 链路断开：复位 60s 探测状态机与 MEM 探针计时。否则探测窗口
              * 中断线，恢复后第一轮会把断线期算进窗口直接判超时重启；
              * 空闲态断线超过 60s，恢复后也会立刻委托重建。断线期间不做
-             * MEM 探针，恢复后重新累计 5s。 */
-            s_norx_state    = ETH_NORX_ST_IDLE;
-            s_norx_ref_tick = osKernelGetTickCount();
-            s_norx_cb_done  = 0U;
-            s_norx_gw_ok    = 0U;
-            s_mem_starve_ms = 0U;
+             * MEM 探针，恢复后重新累计 5s。
+             * 挂起时间线（s_wedge_since/s_wedge_rx_snapshot）与 RPS=0 连续
+             * 轮询计数同样清零：断线期 DMA 已被链路线程停止，若沿用断线前
+             * 的挂起起点，链路恢复后会立刻被判定"已挂起 ≥2s/4s"而误触发
+             * 重建甚至受控重启。 */
+            s_norx_state        = ETH_NORX_ST_IDLE;
+            s_norx_ref_tick     = osKernelGetTickCount();
+            s_norx_cb_done      = 0U;
+            s_norx_gw_ok        = 0U;
+            s_mem_starve_ms     = 0U;
+            s_wedge_since       = 0U;
+            s_wedge_rx_snapshot = 0U;
+            s_rx0_polls         = 0U;
             continue;
         }
 
@@ -871,7 +897,6 @@ static void eth_watchdog_task(void *argument)
         /* RPS=0 = 接收进程已停（Stop/复位后）。健康空闲恒为 RPS=2；链路恢复
          * 的 Start_IT 窗口内 RPS=0 是瞬态（<10ms）。要求连续 2 次轮询（1s）
          * 均停且无新帧才判僵尸态，排除启动/恢复瞬态。 */
-        static uint32_t s_rx0_polls;
         if ((rps == 0U) && (no_rx > 2000U)) {
             s_rx0_polls++;
         } else {

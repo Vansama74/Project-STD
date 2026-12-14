@@ -138,6 +138,12 @@
 #define LWIP_SO_RCVTIMEO      1 /* UDP recv_timeout，用于探测通道可用性 */
 #define LWIP_SO_SNDTIMEO      1 /* TCP Server 发送超时（app_tcp_server.c 设置，须配 netconn_write_partly） */
 
+/* TCP 监听口地址复用：tcp.c 的 SOF_REUSEADDR 分支（tcp_bind 685/718 行）只在
+ * SO_REUSE=1 时参与编译。app_tcp_server.c 已 ip_set_option(conn->pcb.tcp,
+ * SOF_REUSEADDR)，但 SO_REUSE=0（opt.h 默认）时该选项不生效——客户端断开后
+ * 服务器侧连接在 TIME_WAIT（本地端口 = 监听口）期间重绑持续 ERR_USE。 */
+#define SO_REUSE 1
+
 /* 网络通道资源池（容量核算，随新增 UDP 端口协议重核）：
  * dev 共存构建常驻 netconn = UDP 10011 + UDP 20103(CQ) + UDP 9528(GZ_OL 业务口)
  * + TCP Server listener + TCP Client = 5，叠加 TCP Server 已连接客户端 1 =

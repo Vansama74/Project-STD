@@ -120,6 +120,9 @@ typedef struct {
 
 extern dispatch_ctx_t g_dispatch;
 extern osThreadId_t g_dispatch_task_handle;
+/** 分发丢帧计数：帧已从 RB 读出，但推入协议队列在 10ms 背压窗口内仍失败
+ *  （协议处理任务卡死/队列长期满）。供调试器读取定位，不做打印。 */
+extern volatile uint32_t g_dispatch_drop_count;
 
 /* ---- 调度 API ---- */
 uint8_t proto_index(proto_mask_t mask);

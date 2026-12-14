@@ -84,17 +84,25 @@ void pl_net_init(const uint8_t ip[4], const uint8_t mask[4], const uint8_t gatew
 }
 
 /* ================================================================
- *  链路状态回调 — link up 时通知所有监听器
+ *  链路状态回调 — link up / link down 均通知所有监听器
+ *
+ *  link down 也必须通知：上层通道任务（如 UDP 10011/CQ/GZ_OL）靠
+ *  listener(false) 释放断开信号量、拆除旧 netconn 并进入重建循环。
+ *  只通知 up 会让断线期间数据库/通道状态停留在 UP，链路恢复后旧
+ *  conn 绑定失效地址，收不到任何帧。
+ *
+ *  约束：link down 回调在 ethernet_link_thread 持 ETH_CTRL 锁时执行
+ *  （netif_set_link_down 在锁内调用）。listener 内只允许释放信号量等
+ *  非阻塞操作，不得取 tcpip 核心锁、不得 osDelay/netconn 调用，否则
+ *  与 core→ETH_CTRL→RX_POOL 锁序反向，可能死锁。
  * ================================================================ */
 
 static void ethernet_link_status_updated(struct netif *netif)
 {
-    if (netif_is_up(netif) && netif_is_link_up(netif)) {
-        bool link_up = netif_is_up(netif) && netif_is_link_up(netif);
-        for (int i = 0; i < PL_NET_LINK_LISTENER_MAX; i++)
-            if (g_link_listeners[i])
-                g_link_listeners[i](link_up);
-    }
+    bool link_up = netif_is_up(netif) && netif_is_link_up(netif);
+    for (int i = 0; i < PL_NET_LINK_LISTENER_MAX; i++)
+        if (g_link_listeners[i])
+            g_link_listeners[i](link_up);
 }
 
 /* ================================================================

@@ -36,6 +36,11 @@
  *   持续入向流量挡住 teardown，不再永久占住 accept 循环。 */
 #define TCP_SRV_SEND_TIMEOUT_MS 5000
 #define TCP_SRV_RECV_POLL_MS    500
+/* teardown 时 netconn_close 专用的短发送超时（ms）。连接已被判定不可用
+ * （对端消失/发送写不完整），close 仍会尝试把 FIN/残留数据刷出；沿用 5s
+ * 发送预算会让服务线程在 teardown 阻塞约 5s，期间无法回到 accept 服务
+ * 新连接。这里单独缩短，close 失败即 delete，代价可接受。 */
+#define TCP_SRV_CLOSE_TIMEOUT_MS 200
 
 /* ---- TCP keepalive（accepted 连接；参数对齐 app_tcp_client.c 口径）----
  * 必需性：本通道是「accept → 阻塞 netconn_recv 服务单一客户端 → 断开 → 回 accept」
@@ -232,8 +237,14 @@ void tcp_server_task(void *argument)
             netconn_set_recvtimeout(newconn, TCP_SRV_RECV_POLL_MS);
             s_tcp_link_down = 0;
 
-            /* 服务该客户端直至断开 */
-            tcp_channel_init(&s_tcp_ch, newconn, &g_tcp_server_channel_tmpl);
+            /* 服务该客户端直至断开。
+             * 在发送锁内发布通道（ops/conn/register）：与 teardown 的注销 +
+             * close/delete 互斥，避免 channel_send 看到 ops 已可见但 conn
+             * 尚未写入的半初始化窗口。 */
+            if (osMutexAcquire(s_tcp_tx_mutex, osWaitForever) == osOK) {
+                tcp_channel_init(&s_tcp_ch, newconn, &g_tcp_server_channel_tmpl);
+                osMutexRelease(s_tcp_tx_mutex);
+            }
 
             channel_t *ch = &s_tcp_ch.me;
             struct netbuf *buf;
@@ -268,8 +279,12 @@ void tcp_server_task(void *argument)
                         break;
                     continue;
                 }
-                /* 瞬时内存压力（风暴/洪泛下 pbuf 池耗尽）不应断开客户端 */
+                /* 瞬时内存压力（风暴/洪泛下 pbuf 池耗尽）不应断开客户端；
+                 * 但发送侧已判断链（s_tcp_link_down）时必须及时退出，不能
+                 * 让持续 ERR_MEM 把已死的连接无限期留在 recv 循环里。 */
                 if (recv_err == ERR_MEM) {
+                    if (s_tcp_link_down)
+                        break;
                     osDelay(2);
                     continue;
                 }
@@ -283,6 +298,9 @@ void tcp_server_task(void *argument)
              * 再放锁，后续发送在锁内看到 NULL 直接拒绝。 */
             if (osMutexAcquire(s_tcp_tx_mutex, osWaitForever) == osOK) {
                 tcp_channel_deinit(&s_tcp_ch);
+                /* close 前单独缩短发送超时：避免 FIN/残留数据刷出阻塞约 5s
+                 * （预算定义见 TCP_SRV_CLOSE_TIMEOUT_MS 注释）。 */
+                netconn_set_sendtimeout(newconn, TCP_SRV_CLOSE_TIMEOUT_MS);
                 netconn_close(newconn);
                 netconn_delete(newconn);
                 s_tcp_ch.conn = NULL;
