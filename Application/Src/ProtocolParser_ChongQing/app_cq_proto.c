@@ -108,11 +108,13 @@ void cq_proto_init(void)
 
     /* 第 3 步：两逻辑通道各注册一次拿独立 mask */
     s_cq_mask_udp_cq = app_proto_register(cq_probe_frame, rb);
+    app_proto_set_id(cq_probe_frame, 0x19);
     if (s_cq_mask_udp_cq == 0)
         return;
     app_proto_bind_channel(s_cq_mask_udp_cq, CH_ID_UDP_CQ);
 
     s_cq_mask_udp = app_proto_register(cq_probe_frame, rb);
+    app_proto_set_id(cq_probe_frame, 0x19);
     if (s_cq_mask_udp != 0)
         app_proto_bind_channel(s_cq_mask_udp, CH_ID_UDP);
 

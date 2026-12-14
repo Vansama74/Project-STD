@@ -502,14 +502,17 @@ static void ldi_module_init(void)
 
     /* 每逻辑通道独立 mask，共享同一 RJ45 RB（禁止单 mask 绑多通道） */
     s_ldi_mask_tcp_server = app_proto_register(ldi_probe_frame, rb);
+    app_proto_set_id(ldi_probe_frame, 0x02);
     if (s_ldi_mask_tcp_server != 0)
         app_proto_bind_channel(s_ldi_mask_tcp_server, CH_ID_TCP_SERVER);
 
     s_ldi_mask_tcp_client = app_proto_register(ldi_probe_frame, rb);
+    app_proto_set_id(ldi_probe_frame, 0x02);
     if (s_ldi_mask_tcp_client != 0)
         app_proto_bind_channel(s_ldi_mask_tcp_client, CH_ID_TCP_CLIENT);
 
     s_ldi_mask_udp = app_proto_register(ldi_probe_frame, rb);
+    app_proto_set_id(ldi_probe_frame, 0x02);
     if (s_ldi_mask_udp != 0)
         app_proto_bind_channel(s_ldi_mask_udp, CH_ID_UDP);
 

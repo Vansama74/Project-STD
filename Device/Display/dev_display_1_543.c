@@ -113,6 +113,7 @@ static dev_display_1_543_t g_1_543 = {
         .pixel_map           = _1_543_pixel_map,
         .hub75_buff          = _1_543_hub75_buff,
         .module_code         = MODULE_CODE,
+        .driver_id           = 3,
         .light_level         = DEV_DISPLAY_BRIGHTNESS_MAX,
     },
 };

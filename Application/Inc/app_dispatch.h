@@ -111,6 +111,7 @@ typedef struct {
     proto_mask_t registered_mask;
     ring_buffer_t *proto_rb[PROTO_MAX_COUNT];
     proto_probe_fn_t proto_probe[PROTO_MAX_COUNT];
+    uint8_t proto_id[PROTO_MAX_COUNT]; /* 工厂接口协议 ID（0 = 未映射） */
     osMessageQueueId_t frame_queue[PROTO_MAX_COUNT];
     ring_buffer_t *buf_pool[RB_CNT_MAX];
     osMessageQueueId_t ch_queue;
@@ -127,6 +128,15 @@ extern volatile uint32_t g_dispatch_drop_count;
 /* ---- 调度 API ---- */
 uint8_t proto_index(proto_mask_t mask);
 proto_mask_t app_proto_register(proto_probe_fn_t probe, ring_buffer_t *rb);
+
+/**
+ * @brief 给协议注册工厂接口协议 ID（0x01~0x1F）
+ *
+ * 按 probe 函数匹配所有已注册槽位；同一模块多通道注册只调用一次即可。
+ * 工厂接口 0x0E 依此生成协议适配列表；ID 定义见协议文档 §6.2。
+ */
+void app_proto_set_id(proto_probe_fn_t probe, uint8_t id);
+
 void app_proto_set_frame_queue(proto_mask_t mask, osMessageQueueId_t queue);
 void app_proto_bind_channel(proto_mask_t mask, channel_id_t ch_id);
 ring_buffer_t *app_proto_acquire_buf(uint8_t id, uint16_t size);

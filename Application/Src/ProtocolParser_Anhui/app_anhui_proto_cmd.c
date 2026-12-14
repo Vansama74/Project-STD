@@ -189,12 +189,12 @@ static void _anhui_exec_brightness(uint16_t value)
     if (value == 0) {
         /* 自动亮度：恢复光敏任务（可能被手动档挂起） */
         if (g_light_sensor_task_handle != nullptr)
-            osThreadResume(g_light_sensor_task_handle);
+            app_light_sensor_resume();
         return;
     }
 
     if (g_light_sensor_task_handle != nullptr)
-        osThreadSuspend(g_light_sensor_task_handle); /* 手动设定 → 关闭自动调光 */
+        app_light_sensor_suspend(); /* 手动设定 → 关闭自动调光 */
 
     /* 1~999 均匀映射 8 档：value=1 → 1（最暗）、999 → 8（最亮），
      * 分子最大 6993，结果恒在 1..8 内，不会超 DEV_DISPLAY_BRIGHTNESS_MAX */

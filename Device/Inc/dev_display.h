@@ -59,6 +59,7 @@ struct dev_display {
 
     /* 运行时 */
     const char *module_code; /* 模组编码字符串，由派生模组绑定 */
+    uint8_t driver_id;       /* 工厂接口驱动标识（doc/22 §8.3，0=未知） */
     volatile uint8_t light_level;
     volatile bool dirty;
 

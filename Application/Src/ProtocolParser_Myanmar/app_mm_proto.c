@@ -113,6 +113,7 @@ void mm_proto_init(void)
         return;
 
     s_mm_mask = app_proto_register(mm_probe_frame, rb);
+    app_proto_set_id(mm_probe_frame, 0x1C);
     if (s_mm_mask == 0)
         return;
 

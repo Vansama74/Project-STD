@@ -164,6 +164,25 @@ proto_mask_t app_proto_register(proto_probe_fn_t probe, ring_buffer_t *rb)
 }
 
 /**
+ * @brief 给协议注册工厂接口协议 ID
+ * @param probe  协议探测函数（同一模块的所有 mask 共用同一个 probe）
+ * @param id     协议 ID（0x01~0x1F，0 = 未映射）
+ *
+ * 工厂接口 0x0E 用 proto_id[] 生成协议适配列表；按 probe 匹配所有已注册槽位，
+ * 因此多通道注册的模块只需在 init 末尾调用一次。
+ */
+void app_proto_set_id(proto_probe_fn_t probe, uint8_t id)
+{
+    if (probe == nullptr)
+        return;
+    for (uint8_t i = 0; i < PROTO_MAX_COUNT; i++) {
+        proto_mask_t m = (proto_mask_t)((proto_mask_t)1U << i);
+        if ((g_dispatch.registered_mask & m) && g_dispatch.proto_probe[i] == probe)
+            g_dispatch.proto_id[i] = id;
+    }
+}
+
+/**
  * @brief 设置协议的帧消息队列
  * @param mask   协议掩码
  * @param queue  队列句柄（osMessageQueueId_t，存储为 void *）

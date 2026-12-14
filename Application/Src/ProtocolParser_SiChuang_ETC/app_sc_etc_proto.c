@@ -142,6 +142,7 @@ void sc_etc_proto_init(void)
         return;
 
     s_sc_etc_mask = app_proto_register(sc_etc_probe_frame, rb);
+    app_proto_set_id(sc_etc_probe_frame, 0x14);
     if (s_sc_etc_mask == 0)
         return;
 
@@ -150,6 +151,7 @@ void sc_etc_proto_init(void)
     ring_buffer_t *rb_rs232 = app_proto_acquire_buf(RB_SLOT_RS232, RB_SIZE_RS232);
     if (rb_rs232 != nullptr) {
         s_sc_etc_mask_rs232 = app_proto_register(sc_etc_probe_frame, rb_rs232);
+        app_proto_set_id(sc_etc_probe_frame, 0x14);
         if (s_sc_etc_mask_rs232 != 0)
             app_proto_bind_channel(s_sc_etc_mask_rs232, CH_ID_RS232);
     }

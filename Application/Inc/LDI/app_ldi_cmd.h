@@ -257,10 +257,12 @@ typedef struct [[gnu::packed]] {
     uint8_t model_code[2];    // 型号代码
     uint8_t date_bcd[4];      // 日期 BCD 码 (如 2026-05-12 → 0x20 0x26 0x05 0x12)
     uint8_t version_serial;   // 版本序列号
-    uint8_t reserved[3];      // 保留, 填 00H
+    uint8_t mem_usage;        // 内存使用率, 百分比 (如 60% -> 0x3C)
+    uint8_t temperature;      // 设备温度, 摄氏度 (无传感器填 0)
+    uint8_t custom_len;       // 个性化监控信息字节长度 S (无则 0)
 } ldi_device_info_t;
 
-/* 契约：固定 17B（含 reserved[3]）；padding/对齐错位 = 静默收发错帧。 */
+/* 契约：固定 17B（含 mem_usage/temperature/custom_len）；padding/对齐错位 = 静默收发错帧。 */
 
 /** 设备验证申请帧 DATA 域（0EH） */
 typedef struct [[gnu::packed]] {

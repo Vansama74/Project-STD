@@ -90,6 +90,7 @@ static dev_display_1_577_t g_1_577 = {
         .pixel_map           = _1_577_pixel_map,
         .hub75_buff          = _1_577_hub75_buff,
         .module_code         = MODULE_CODE,
+        .driver_id           = 4,
         .light_level         = DEV_DISPLAY_BRIGHTNESS_MAX,
     },
 };

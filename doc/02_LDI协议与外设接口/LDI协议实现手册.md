@@ -1,6 +1,7 @@
 # LDI 协议实现手册（完整版）
 
-> **协议来源**：《交路网函〔2024〕86 号 附件 2》（同目录 `交路网函〔2024〕86号 附件2.txt`）。
+> **协议来源**：《交路网函〔2024〕86 号 附件 2》（同目录 `交路网函〔2024〕86号 附件2.docx`）；2026-12-14 起 B1H 6.1.2、0CH 5.1.1 对齐《收费站标准化接口规范》2024-10-25 附件3。
+> **B1H 格式开关**：编译期宏 `LDI_B1H_SPEC_PREFIX`（默认 `1`=规范 2B 长度前缀；`0`=旧 LDI 自测工具兼容，无前缀 4B；见 §4.10、§6）。
 > **实现来源**：本工程 `Application/Src/LDI/`（app_ldi.c / app_ldi_cmd.c / app_ldi_device.c / app_vms_ctrl.c）；配置持久化在 `Application/Src/Config/app_ldi_int_cfg.c`（Sector 11 槽日志），配置结构定义见 `Application/Inc/LDI/app_ldi_cfg.h`。
 > **会话状态机权威**：同目录 `LDI会话状态机与命令门禁.md`（本文与其冲突时以代码为准并回改）。
 > 生成日期：2026-11-19。
@@ -117,6 +118,10 @@ E1H DATA：标准头 + DeviceNum(1) + 模块条目（**与 0BH 同构，变长**
 DATA：标准头(20) + RunningTime(4, 秒) + RunningStatus(1) + ConnectStatus(1) + DeviceNum(1)
 + N ×（type(1)+index(1)+可用状态(1)+异常编码(1)+运行状态(1)+厂商码(2)+型号码(2)+日期 BCD(4)+版本序列号(1)+内存使用率(1)+温度(1)+S(1)+个性化 S 字节）。
 实现：AUTHED/READY 每 **5 秒**发送一次到会话通道；未认证不发送。
+- 模块 `available_status`/`error_code`：`ldi_device_available(type)` 为真 → 00H/00H，否则 01H/01H（默认模块 E6/E7/E8/F4 均可用）。
+- 模块 `running_status`：默认 `available ? 00H : 01H`；E6/E7/E8 由 `ldi_device_fill_sta()` 填业务态；F4 固定 00H（停止播报）。
+- 整机 `RunningStatus`：任一模块不可用 → 01H，否则 00H；**不把屏开/绿灯/报警等业务态算整机故障**。`ConnectStatus` 固定 00H（0CH 只在会话通道发送）。
+- 内存使用率 = `(configTOTAL_HEAP_SIZE - xPortGetFreeHeapSize()) * 100 / configTOTAL_HEAP_SIZE`；温度 00H（无温度传感器）；S = 00H（无个性化信息，帧长保持 27+17N）。
 
 ### 4.7 0EH 设备验证申请 / E0H
 
@@ -129,7 +134,7 @@ E0H DATA（21B）：标准头 + ErrorCode（00H 认证成功）。
 
 0FH DATA：标准头 + DeviceType(1) + DeviceIndex(1) + UpdateVersion(10)。
 F0H DATA：标准头 + DeviceType(1) + DeviceIndex(1) + UpdateMD5(10) + UpdateFilesize(4) + UpdateFile(N)。
-实现：本固件回复"不支持/失败"；固件升级走 IAP/Recovery 流程（见 doc/07）。
+实现：`cmd_update()` 为空桩，收到 0FH 不回 F0H；固件升级走 IAP/Recovery 流程（见 doc/07）。
 
 ### 4.9 1AH 设备初始化 / A1H
 
@@ -156,7 +161,14 @@ A1H DATA：标准头 + DeviceNum(1) + N×(type+index+状态(1)+软件版本(2)+�
 | F4H 语音 | Type(1)：00H 文字/01H 序列 + Length(2B) + Data(N) | — |
 
 应答模块帧：type(1)+index(1)+FuncType(1)+CtlStatus(1)（00H 成功/01H 失败）；
-E4H 额外带 UnixTime1(8) + UnixTime2(8)（毫秒）。
+规范 6.1.2 要求每模块前带 2 字节大端长度；E4H 额外带 UnixTime1(8) + UnixTime2(8)（毫秒）。
+
+**B1H 应答格式（2026-12-14）**：默认 `LDI_B1H_SPEC_PREFIX=1` 按规范输出
+`24B 头 + DeviceNum + N×[2B 大端长度(4) + 4B 模块帧]`；`=0` 时输出旧 LDI 自测工具兼容格式
+`24B 头 + DeviceNum + N×4B`（无前缀）。旧工具自测引擎按无前缀解析、工厂消息列表按规范前缀解析，
+二者不能同时满足，故用编译期宏切换；V1.3 厂测工具（`F:\测试软件\四川_费额显示器_车道屏_雨棚信号灯测试软件V1.3`）
+按规范前缀解析，默认构建即兼容。**E4 未实现**：无硬件动作、未在 `LDI_MODULE_LIST` 注册，
+规范要求的 20B（含 UnixTime1/2）响应未做，当前 B1H 对 E4 仍为 4B 模块帧（配置 E4 时 1BH 仍回 00H）。
 
 字体颜色 FontColor（E6H / E9H 共用）：01H 绿 / 02H 红 / 03H 黄（协议原文 01H~03H）；
 04H 蓝 / 05H 紫 / 06H 青 / 07H 白（本工程扩展，复用 `display_color_t` 的 `COLOR_BLUE`~`COLOR_WHITE`）。
@@ -165,7 +177,7 @@ E4H 额外带 UnixTime1(8) + UnixTime2(8)（毫秒）。
 04H 全蓝 / 05H 全紫 / 06H 全青 / 07H 全白（协议原文 00H~07H，复用同一 `display_color_t` 枚举；
 固件原实现仅 00H~03H，本次补齐 04H~07H；>07H 仍按文字清屏）。
 
-实现：E6/E7/E8/E9 走设备层执行并镜像到四川 ETC 帧（doc/20）；EA/EB/F4 当前为占位（不执行、按协议回状态），F4H 适配见专门任务。
+实现：E6/E7/E8/E9 走设备层执行并镜像到四川 ETC 帧（doc/20）；F4H 已实现 `Type=00H` 按文字播报（USART6 TTS，`Type=01H` 回 `01H`）；E4 为 TODO（无硬件动作、未在 `LDI_MODULE_LIST`）；EA/EB 占位（未在 `LDI_MODULE_LIST`）。
 
 ### 4.11 1CH / C1H
 
@@ -184,15 +196,15 @@ E4H 额外带 UnixTime1(8) + UnixTime2(8)（毫秒）。
 | E1H | RSU 路侧单元 | 协议定义（未在本固件注册） | 未实现 |
 | E2H | 高清车牌识别 | 同上 | 未实现 |
 | E3H | 车型识别 | 同上 | 未实现 |
-| E4H | 电动栏杆机 | 13B | 落杆/抬杆 |
+| E4H | 电动栏杆机 | 13B | TODO（无动作；未在 LDI_MODULE_LIST；配置后 1BH 仍回 00H） |
 | E5H | 车辆检测器 | 13B | 未实现（协议为上报类） |
 | E6H | 信息显示屏 | 13B | 显示/清屏 ✅ |
 | E7H | 通行信号灯 | 4B | 绿/红/黄 ✅ |
 | E8H | 报警器 | 4B | 开/关/模式/保持 ✅ |
-| E9H | LED 情报板 | 12B | 显示/清屏 ✅ |
-| EAH | 雨棚信号灯 | 4B | 占位 |
-| EBH | 雾灯 | 4B | 占位 |
-| F4H | 语音播报 | 12B | 占位（独立任务适配中） |
+| E9H | LED 情报板 | 12B | 显示/清屏（vms_ctrl）；未在 LDI_MODULE_LIST → 0CH 报不可用 |
+| EAH | 雨棚信号灯 | 4B | 占位（未在 LDI_MODULE_LIST） |
+| EBH | 雾灯 | 4B | 占位（未在 LDI_MODULE_LIST） |
+| F4H | 语音播报 | 12B | Type=00H 文字播报 ✅（USART6 TTS）；Type=01H 回 01H |
 
 ## 6. 固件实现差异与裁决（2026-11-19）
 
@@ -206,8 +218,10 @@ E4H 额外带 UnixTime1(8) + UnixTime2(8)（毫秒）。
 | 应答状态码 | 00/其他 | 0AH/0BH 落盘失败回 01H；门禁拒绝的 1AH/1BH 回 A1H/B1H 且 DeviceNum=0 |
 | 断链 | 未定义 | 会话锚点 + 边沿复位：锚定通道销毁/换代/掉线 → 回 UNINIT 重发 0EH |
 | 发送阻塞 | 未定义 | 独立 TX 任务 + 队列（平台零窗口不阻塞处理/定时任务） |
-| 1CH/0FH | 定义 | 本固件不主动发 1CH；0FH 回不支持 |
-| **B1H 模块条目** | 协议 6.1.2：每模块前有 2 字节长度 | **本固件实际：无长度前缀**，条目固定 4B（type/index/func/status），B1H = 24B 头 + DeviceNum + N×4B（台架字节级实证 2026-11-19） |
+| 1CH/0FH | 定义 | 本固件不主动发 1CH；0FH 为空桩，不回 F0H |
+| **B1H 模块条目** | 协议 6.1.2：每模块前有 2 字节长度 | 默认按规范输出 `N×[2B 大端长度(4) + 4B 模块]`；`LDI_B1H_SPEC_PREFIX=0` 时兼容旧自测工具：无前缀 4B（2026-12-14 台上验证；V1.3 厂测工具按规范前缀解析） |
+| **0CH 状态字段** | 17B+S；可用/运行状态有语义 | `available_status`/`error_code` 按 `ldi_device_available()`；`running_status` 为 E6/E7/E8 业务态 + F4=00H；整机只按模块不可用报 01H；内存=heap%、温度=0、S=0 |
+| **E4/E5/EA/EB** | 10.1 栏杆控制等 | 未实现（TODO）；配置进 `g_ldi.cfg.modules` 后 1BH 仍回 00H（假成功）、未配置回 01H；E4 规范 20B 响应（UnixTime1/2）未做 |
 
 ## 7. 校验与示例
 
@@ -221,5 +235,5 @@ E4H 额外带 UnixTime1(8) + UnixTime2(8)（毫秒）。
 
 1. E4H 0BH 条目 param 语义（FilterTime）设备端是否需要执行。
 2. 1CH 上报确认（C1H）是否需要本固件实现主动上报。
-3. F4H Type=01H（语音序列）本板语音板不支持，需确认回退策略（回 01H 失败或忽略）。
-4. 0FH 是否需接入 Recovery 升级流程（当前走 IAP）。
+3. F4H Type=01H（语音序列）本板语音板不支持，当前回 `01H` 失败（已定）。
+4. 0FH 当前为空桩不回帧；是否接入 Recovery 升级流程（当前走 IAP）待定。

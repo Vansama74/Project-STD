@@ -283,7 +283,7 @@ static void factory_monitor_task(void *argument)
          * 暂停光敏，强制最大亮度 */
         if (!_factory_wait_tst(osWaitForever))
             goto idle_restart;
-        osThreadSuspend(g_light_sensor_task_handle);
+        app_light_sensor_suspend();
         dev_display_set_brightness(dsp, DEV_DISPLAY_BRIGHTNESS_MAX);
         dev_display_fill(dsp, 0, 0, dsp->screen_rows, dsp->screen_cols, COLOR_BLACK);
         dev_display_commit_frame(dsp);
@@ -318,7 +318,7 @@ static void factory_monitor_task(void *argument)
         }
 
         /* 老化退出（含业务数据中止）→ 恢复光敏自动调光 */
-        osThreadResume(g_light_sensor_task_handle);
+        app_light_sensor_resume();
 
         /* ===== 第12次按键 → OBLIQUE_SCAN: 斜扫模式 ===== */
         app_test_oblique_scan();

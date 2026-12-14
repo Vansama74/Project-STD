@@ -2,6 +2,8 @@
 
 #include <time.h>
 
+#include "FreeRTOS.h"
+
 #include "crc_utils.h"
 #include "pl_crc.h"
 #include "app_ldi_cfg.h"
@@ -14,6 +16,12 @@
 #include "app_ldi_device.h"
 #include "app_udp.h"
 #include "app_tcp_server.h"
+
+/* B1H 模块帧格式：1=规范 6.1.2（每模块 2B 大端长度前缀）；0=旧 LDI 自测工具兼容（无前缀，固定 4B）。
+ * 生产构建默认 1；台架用旧自测工具时以 -DLDI_B1H_SPEC_PREFIX=0 构建。 */
+#ifndef LDI_B1H_SPEC_PREFIX
+#define LDI_B1H_SPEC_PREFIX (1)
+#endif
 
 /** 请求帧序号（由 ldi_probe_frame 保存，用于响应帧回显） */
 
@@ -808,9 +816,14 @@ void ldi_send_sta_rpt(channel_t *ch)
     rpt->running_time[2] = (uint8_t)(rt >> 8);
     rpt->running_time[3] = (uint8_t)rt;
 
-    rpt->running_status = 0x00; /* 暂填正常 */
-    rpt->connect_status = 0x00; /* 暂填已连接 */
+    rpt->connect_status = 0x00;
     rpt->device_num     = g_ldi.cfg.module_count;
+
+    uint32_t free_heap  = (uint32_t)xPortGetFreeHeapSize();
+    uint32_t heap_total = (uint32_t)configTOTAL_HEAP_SIZE;
+    uint8_t mem_pct     = (heap_total > free_heap) ? (uint8_t)(((heap_total - free_heap) * 100U) / heap_total) : 100U;
+    if (mem_pct > 100U)
+        mem_pct = 100U;
 
     /* 从 RTC 反推当前日期，转为 BCD 码（每字节 = 十位<<4 | 个位）
      * 例: 2026-05-13 → {0x20, 0x26, 0x05, 0x13} */
@@ -824,22 +837,28 @@ void ldi_send_sta_rpt(channel_t *ch)
         (uint8_t)((tm->tm_mday / 10 << 4) | (tm->tm_mday % 10)),           // 日期 BCD
     };
 
+    bool any_bad = false;
     for (uint8_t i = 0; i < g_ldi.cfg.module_count; i++) {
-        rpt->devices[i].device_type      = g_ldi.cfg.modules[i].device_type;
-        rpt->devices[i].device_index     = g_ldi.cfg.modules[i].device_index;
-        rpt->devices[i].available_status = 0x00; /* 暂填可用 */
-        rpt->devices[i].error_code       = 0x00;
-        rpt->devices[i].running_status   = 0x01;
-        /* E6/E7/E8：用设备能力层真实状态覆盖默认值 */
+        rpt->devices[i].device_type  = g_ldi.cfg.modules[i].device_type;
+        rpt->devices[i].device_index = g_ldi.cfg.modules[i].device_index;
+        bool avail                   = ldi_device_available(g_ldi.cfg.modules[i].device_type);
+        rpt->devices[i].available_status = avail ? 0x00 : 0x01;
+        rpt->devices[i].error_code       = avail ? 0x00 : 0x01;
+        rpt->devices[i].running_status   = avail ? 0x00 : 0x01;
         (void)ldi_device_fill_sta(g_ldi.cfg.modules[i].device_type, &rpt->devices[i]);
-        rpt->devices[i].vendor_code[0]   = '0'; /* 暂填默认厂商代码 */
-        rpt->devices[i].vendor_code[1]   = '7';
-        rpt->devices[i].model_code[0]    = '2'; /* 暂填默认型号代码 */
-        rpt->devices[i].model_code[1]    = '1';
+        rpt->devices[i].mem_usage   = mem_pct;
+        rpt->devices[i].temperature = 0x00; /* 无温度传感器，按 0 上报 */
+        rpt->devices[i].custom_len  = 0x00; /* 无个性化信息，S=0，帧长保持 17B */
+        if (!avail)
+            any_bad = true;
+        rpt->devices[i].vendor_code[0] = '0'; /* 暂填默认厂商代码 */
+        rpt->devices[i].vendor_code[1] = '7';
+        rpt->devices[i].model_code[0]  = '2'; /* 暂填默认型号代码 */
+        rpt->devices[i].model_code[1]  = '1';
         memcpy(rpt->devices[i].date_bcd, dt, sizeof(dt));
         rpt->devices[i].version_serial = 0x01; /* 暂填默认版本 */
-        memset(rpt->devices[i].reserved, 0, sizeof(rpt->devices[i].reserved));
     }
+    rpt->running_status = any_bad ? 0x01 : 0x00;
 
     uint16_t payload_len = sizeof(ldi_sta_rpt_t) + g_ldi.cfg.module_count * sizeof(ldi_device_info_t);
     uint8_t seq          = ldi_next_rpt_seq();
@@ -1043,14 +1062,17 @@ static void cmd_ctrl(channel_t *ch, void *data)
         return;
     }
 
-    /* 响应总长防御钳制 ≤ tx_buf 容量（LDI_TX_BUF_SIZE=512），超限回错误应答。
-     * device_num 已钳制 ≤13，响应最长 25+13×4=77 字节恒不超限，保留防御 */
+    /* 响应总长防御钳制 ≤ tx_buf 容量（LDI_TX_BUF_SIZE=512），超限回错误应答 */
+#if LDI_B1H_SPEC_PREFIX
+    if (sizeof(ldi_ctrl_rsp_t) + (uint32_t)device_num * (2U + sizeof(ldi_ctrl_rsp_payload_t)) > LDI_TX_BUF_SIZE) {
+#else
     if (sizeof(ldi_ctrl_rsp_t) + (uint32_t)device_num * sizeof(ldi_ctrl_rsp_payload_t) > LDI_TX_BUF_SIZE) {
+#endif
         _ldi_ctrl_error_rsp(ch);
         return;
     }
 
-    uint8_t buf[sizeof(ldi_ctrl_rsp_t) + device_num * sizeof(ldi_ctrl_rsp_payload_t)];
+    uint8_t buf[sizeof(ldi_ctrl_rsp_t) + LDI_DEV_TYPE_COUNT * (2 + sizeof(ldi_ctrl_rsp_payload_t))];
     ldi_ctrl_rsp_t *rsp = (ldi_ctrl_rsp_t *)buf;
     ldi_build_ctrl_rsp_head(&rsp->head, LDI_CMD_CTRL_RSP);
     rsp->device_num = device_num;
@@ -1176,7 +1198,23 @@ static void cmd_ctrl(channel_t *ch, void *data)
         ptr += mod_len;
     }
 
+#if LDI_B1H_SPEC_PREFIX
+    {
+        uint8_t out[sizeof(ldi_ctrl_rsp_t) + LDI_DEV_TYPE_COUNT * (2 + sizeof(ldi_ctrl_rsp_payload_t))];
+        memcpy(out, rsp, sizeof(ldi_ctrl_rsp_t));
+        uint8_t *p = out + sizeof(ldi_ctrl_rsp_t);
+        for (uint8_t i = 0; i < device_num; i++) {
+            p[0] = 0x00;
+            p[1] = (uint8_t)sizeof(ldi_ctrl_rsp_payload_t);
+            p += 2;
+            memcpy(p, &rsp->modules[i], sizeof(ldi_ctrl_rsp_payload_t));
+            p += sizeof(ldi_ctrl_rsp_payload_t);
+        }
+        ldi_send_response(ch, LDI_CMD_CTRL_RSP, g_ldi.rsp_seq, out, (uint16_t)(p - out));
+    }
+#else
     LDI_RESPOND_EX(ch, LDI_CMD_CTRL_RSP, g_ldi.rsp_seq, *rsp, device_num * sizeof(ldi_ctrl_rsp_payload_t));
+#endif
 }
 
 /**

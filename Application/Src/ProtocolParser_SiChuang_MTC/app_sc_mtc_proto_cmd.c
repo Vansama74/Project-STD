@@ -314,11 +314,11 @@ static void _sc_mtc_exec_brightness(uint8_t val)
         return;
     if (val == 0U) {
         if (g_light_sensor_task_handle != nullptr)
-            osThreadResume(g_light_sensor_task_handle); /* 开启自动调光（恢复光敏任务） */
+            app_light_sensor_resume(); /* 开启自动调光（恢复光敏任务） */
         return;
     }
     if (g_light_sensor_task_handle != nullptr)
-        osThreadSuspend(g_light_sensor_task_handle); /* 关闭自动调光 */
+        app_light_sensor_suspend(); /* 关闭自动调光 */
     dev_display_set_brightness(d, val);
 }
 

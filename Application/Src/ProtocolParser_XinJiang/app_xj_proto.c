@@ -114,6 +114,7 @@ void xj_proto_init(void)
     ring_buffer_t *rb485 = app_proto_acquire_buf(RB_SLOT_RS485, RB_SIZE_RS485);
     if (rb485 != nullptr) {
         s_xj_mask_rs485 = app_proto_register(xj_probe_frame, rb485);
+        app_proto_set_id(xj_probe_frame, 0x1B);
         if (s_xj_mask_rs485 != 0)
             app_proto_bind_channel(s_xj_mask_rs485, CH_ID_RS485);
     }
@@ -121,6 +122,7 @@ void xj_proto_init(void)
     ring_buffer_t *rb232 = app_proto_acquire_buf(RB_SLOT_RS232, RB_SIZE_RS232);
     if (rb232 != nullptr) {
         s_xj_mask_rs232 = app_proto_register(xj_probe_frame, rb232);
+        app_proto_set_id(xj_probe_frame, 0x1B);
         if (s_xj_mask_rs232 != 0)
             app_proto_bind_channel(s_xj_mask_rs232, CH_ID_RS232);
     }

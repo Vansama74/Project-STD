@@ -26,9 +26,10 @@
 #include "dev_rs232_voice.h"
 #include "app_ldi_etc_bridge.h"
 
-/* ---- LDI → 四川 ETC 转义钩子（weak 空实现）----
- * 强实现见 Application/Src/app_ldi_etc_bridge.c；EIDE 排除该文件时回退到本层，
- * 钩子退化为无操作（不影响 LDI 自身行为与应答）。 */
+/* ---- LDI 镜像（转义）钩子（weak 空实现）----
+ * 强实现见 ETC / MTC / 治超三个桥之一（app_ldi_etc_bridge.c / app_ldi_mtc_bridge.c /
+ * app_ldi_ol_bridge.c，EIDE 三选一）；三个都排除时回退到本层，钩子退化为无操作
+ * （不影响 LDI 自身行为与应答）。 */
 __attribute__((weak)) void app_ldi_etc_display(uint8_t row, const uint8_t *text, uint16_t len)
 {
     (void)row;
@@ -354,7 +355,7 @@ ldi_dev_result_t ldi_device_lane_signal_ctrl(const ldi_ctrl_signal_t *ctrl)
                 return LDI_DEV_FAIL;
             s_signal_sta.color          = 0x03;
             s_signal_sta.running_status = 0x00; /* A.1 无黄，按红灯 */
-            app_ldi_etc_lamp(0x03);             /* 黄色无 ETC 对应帧，由转义模块决定不发 */
+            app_ldi_etc_lamp(0x03);             /* 黄灯：ETC 桥不发；治超桥按红叉发 99 00 */
             return LDI_DEV_OK;
         default:
             return LDI_DEV_FAIL;
@@ -465,6 +466,9 @@ bool ldi_device_fill_sta(uint8_t device_type, ldi_device_info_t *info)
             return true;
         case LDI_DEV_TYPE_ALARM:
             info->running_status = s_alarm_sta.running_status;
+            return true;
+        case LDI_DEV_TYPE_VOICE:
+            info->running_status = 0x00; /* 语音未播报=正常；F4H 文档口径 */
             return true;
         default:
             return false;

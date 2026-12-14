@@ -11,6 +11,9 @@
 
 #include "app_dispatch.h"
 
+/* 工厂接口 0x0E 用：本文件编入时覆盖 app_iap_cmd.c 的 weak 0，报告 0x03 协议项 */
+const volatile uint8_t app_ldi_etc_bridge_present = 1U;
+
 /* 四川 ETC 出站帧字节（帧结构见 app_sc_etc_proto_parse.c） */
 #define ETC_FRAME_HEAD      (0x0AU)
 #define ETC_FRAME_TAIL      (0x0DU)

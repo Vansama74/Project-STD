@@ -202,6 +202,7 @@ void SignUpTask(void *argument)
         return;
 
     s_ah_mqtt_mask = app_proto_register(ah_mqtt_probe_frame, rb);
+    app_proto_set_id(ah_mqtt_probe_frame, 0x1F);
     if (s_ah_mqtt_mask == 0)
         return;
 

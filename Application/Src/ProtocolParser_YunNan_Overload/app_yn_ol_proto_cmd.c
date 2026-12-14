@@ -419,14 +419,14 @@ static int _yn_ol_exec_brightness(uint8_t level)
 
     if (level == 0U) {
         if (g_light_sensor_task_handle != nullptr)
-            osThreadResume(g_light_sensor_task_handle);
+            app_light_sensor_resume();
         return YN_OL_EXEC_OK;
     }
 
     if (level > DEV_DISPLAY_BRIGHTNESS_MAX)
         return YN_OL_EXEC_BAD_PARAM;
     if (g_light_sensor_task_handle != nullptr)
-        osThreadSuspend(g_light_sensor_task_handle); /* 手动设定 → 关闭自动调光 */
+        app_light_sensor_suspend(); /* 手动设定 → 关闭自动调光 */
     dev_display_set_brightness(d, level);            /* 协议档位与硬件档位恒等映射 */
     return YN_OL_EXEC_OK;
 }

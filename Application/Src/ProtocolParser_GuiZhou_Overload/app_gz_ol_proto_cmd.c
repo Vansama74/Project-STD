@@ -219,7 +219,7 @@ static void _gz_ol_exec_full_color(const gz_ol_rgb_t *rgb)
 
     /* 副作用：关闭自动调光 + 亮度 8（复现源固件 lightFLAG=false / lightLev=8） */
     if (g_light_sensor_task_handle != nullptr) {
-        osThreadSuspend(g_light_sensor_task_handle);
+        app_light_sensor_suspend();
         s_gz_ol_auto_dim_off = true;
     }
     dev_display_t *d = dev_display_get();
@@ -242,7 +242,7 @@ void gz_ol_resume_auto_dim(void)
     if (!s_gz_ol_auto_dim_off)
         return;
     if (g_light_sensor_task_handle != nullptr)
-        osThreadResume(g_light_sensor_task_handle);
+        app_light_sensor_resume();
     s_gz_ol_auto_dim_off = false;
 }
 

@@ -71,6 +71,7 @@ void sc_ol_proto_init(void)
         return;
 
     s_sc_ol_mask = app_proto_register(sc_ol_probe_frame, rb);
+    app_proto_set_id(sc_ol_probe_frame, 0x16);
     if (s_sc_ol_mask == 0)
         return;
 
@@ -79,6 +80,7 @@ void sc_ol_proto_init(void)
     ring_buffer_t *rb_rs232 = app_proto_acquire_buf(RB_SLOT_RS232, RB_SIZE_RS232);
     if (rb_rs232 != nullptr) {
         s_sc_ol_mask_rs232 = app_proto_register(sc_ol_probe_frame, rb_rs232);
+        app_proto_set_id(sc_ol_probe_frame, 0x16);
         if (s_sc_ol_mask_rs232 != 0)
             app_proto_bind_channel(s_sc_ol_mask_rs232, CH_ID_RS232);
     }

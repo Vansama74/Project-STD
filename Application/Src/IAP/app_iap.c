@@ -47,6 +47,7 @@ static proto_mask_t s_iap_mask_udp;
         return;
 
     s_iap_mask_udp = app_proto_register(iap_probe_frame, rb);
+    app_proto_set_id(iap_probe_frame, 0x01);
     if (s_iap_mask_udp == 0)
         return;
 
@@ -87,13 +88,14 @@ void iap_handle_task(void *argument)
         iap_frame_t *frame_data = (iap_frame_t *)msg->data;
         uint8_t cmd             = (uint8_t)((frame_data->cmd) & 0xff);
 
-        /* 查表越界防护：cmd 为 uint8_t 可达 255，须先校验小于表元素个数（IAP_CMD_COUNT，
-         * 与 g_iap_cmd_table[] 条目数保持同步，见 app_iap_cmd.c）。
-         * 越界帧静默丢弃——IAP 协议无错误应答约定，无法回 NACK。 */
-        if (cmd >= IAP_CMD_COUNT)
-            continue;
-
-        g_iap_cmd_table[cmd](msg->ch, frame_data);
+        /* 查表越界防护：cmd 为 uint8_t 可达 255。
+         * 0x00~0x11 已定义命令查表；0x12~0x7F 按工厂协议回 0xB4xx + 状态 3；
+         * 0x80~0xFF 保留静默（与第一版 IAP 的“无 NACK”兼容）。 */
+        if (cmd < IAP_CMD_COUNT) {
+            g_iap_cmd_table[cmd](msg->ch, frame_data);
+        } else if (cmd >= 0x08U && cmd <= 0x7FU) {
+            iap_send_status(msg->ch, frame_data, 0x0000B400U | cmd, 3U);
+        }
     }
 }
 

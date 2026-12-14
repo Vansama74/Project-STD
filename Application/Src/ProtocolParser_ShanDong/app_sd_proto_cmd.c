@@ -148,13 +148,13 @@ static void _sd_exec_brightness(uint8_t level)
     if (level == 0) {
         /* 自动调节亮度：恢复光敏任务（可能被手动档挂起） */
         if (g_light_sensor_task_handle != nullptr)
-            osThreadResume(g_light_sensor_task_handle);
+            app_light_sensor_resume();
         return;
     }
     if (level < 1 || level > 5)
         return;
     if (g_light_sensor_task_handle != nullptr)
-        osThreadSuspend(g_light_sensor_task_handle); /* 手动设定 → 关闭自动调光 */
+        app_light_sensor_suspend(); /* 手动设定 → 关闭自动调光 */
     dev_display_set_brightness(d, s_sd_brightness_map[level - 1]);
 }
 

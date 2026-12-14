@@ -245,7 +245,7 @@ static void _gx_exec_brightness(const gx_parsed_cmd_t *cmd)
         return;
 
     if (!s_gx_auto_dim_off && g_light_sensor_task_handle != nullptr) {
-        osThreadSuspend(g_light_sensor_task_handle);
+        app_light_sensor_suspend();
         s_gx_auto_dim_off = true;
     }
     dev_display_set_brightness(d, levels[cmd->brightness & 0x03U]);

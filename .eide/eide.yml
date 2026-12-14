@@ -14,6 +14,8 @@ virtualFolder:
         - path: Application/Src/app_net_boot.c
         - path: Application/Src/app_default_display.c
         - path: Application/Src/app_ldi_etc_bridge.c
+        - path: Application/Src/app_ldi_mtc_bridge.c
+        - path: Application/Src/app_ldi_ol_bridge.c
         - path: Application/Src/app_render.c
         - path: Application/Src/app_scroll.c
         - path: Application/Src/app_key.c
@@ -479,6 +481,9 @@ targets:
       - <virtual_root>/Application/protocol/rls
       - <virtual_root>/Application/protocol/ldi
       - <virtual_root>/Application/app_factory_test_mm.c
+      - <virtual_root>/Application/app_ldi_etc_bridge.c
+      - <virtual_root>/Application/app_ldi_mtc_bridge.c
+      - <virtual_root>/Application/app_ldi_ol_bridge.c
       - <virtual_root>/Device/Display/dev_display_22_1665.c
       - <virtual_root>/Device/Display/dev_display_1_260.c
       - <virtual_root>/Device/Display/dev_display_1_969.c
@@ -672,7 +677,6 @@ targets:
       - <virtual_root>/Application/protocol/ProtocolParser_GuiZhou
       - <virtual_root>/Application/protocol/ProtocolParser_Anhui
       - <virtual_root>/Application/protocol/ProtocolParser_XinJiang
-      - <virtual_root>/Device/Display/dev_display_1_263.c
       - <virtual_root>/Device/LaneLight/DryContact/dev_LaneLight_DryContact.c
       - <virtual_root>/Application/protocol/ProtocolParser_GuangXi
       - <virtual_root>/Application/protocol/ProtocolParser_QingHai
@@ -680,6 +684,9 @@ targets:
       - <virtual_root>/Device/LaneLight/dev_LaneLight_DryContact.c
       - <virtual_root>/Device/Display/dev_display_1_969.c
       - <virtual_root>/Device/Display/dev_p5_64x32_.c
+      - <virtual_root>/Application/app_ldi_mtc_bridge.c
+      - <virtual_root>/Application/app_ldi_ol_bridge.c
+      - <virtual_root>/Device/Display/dev_display_1_263.c
     settings:
       debugger: cortex-debug
     toolchain: GCC

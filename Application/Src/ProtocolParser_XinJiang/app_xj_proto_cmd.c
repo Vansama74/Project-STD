@@ -42,7 +42,7 @@ static void _xj_apply_brightness(uint8_t v)
     if (v == 0U) {
         if (s_xj_auto_dim_off) {
             if (g_light_sensor_task_handle != nullptr)
-                osThreadResume(g_light_sensor_task_handle);
+                app_light_sensor_resume();
             s_xj_auto_dim_off = false;
         }
         return;
@@ -52,7 +52,7 @@ static void _xj_apply_brightness(uint8_t v)
     const uint8_t level = (uint8_t)(1U + ((uint32_t)(v - 1U) * (DEV_DISPLAY_BRIGHTNESS_MAX - 1U)) / 254U);
 
     if (g_light_sensor_task_handle != nullptr) {
-        osThreadSuspend(g_light_sensor_task_handle);
+        app_light_sensor_suspend();
         s_xj_auto_dim_off = true;
     }
     dev_display_set_brightness(d, level);

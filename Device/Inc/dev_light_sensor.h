@@ -22,6 +22,7 @@ typedef struct {
     dev_display_t *display;
     uint8_t min_level;  /* 自动调光最低亮度 (1~8) */
     uint8_t max_level;  /* 自动调光最高亮度 (1~8) */
+    uint16_t last_raw;  /* 最近一次 8 次 ADC 均值（0~4000），供查询读取 */
 } light_sensor_dev_t;
 
 void dev_light_sensor_init(light_sensor_dev_t *dev, dev_display_t *display);

@@ -33,6 +33,7 @@ rsp->modules[i].status = found ? 0x00 : 0x01;
 
 应答（B1H）按规范 §6.1.2 逐模块带 2 字节大端长度前缀，模块响应帧固定 4 字节：
 `00 04` + DeviceType(`F4H`) + DeviceIndex + DeviceFuncType(`01H`) + CtlStatus(`00H` 成功 / `01H` 失败)。
+（2026-12-14：默认 `LDI_B1H_SPEC_PREFIX=1` 即此格式；`=0` 的旧自测工具兼容构建为无前缀 4B，见 `LDI协议实现手册.md` §4.10。）
 
 **本实现只支持 `Type = 00H`（按文字播报）**：本板语音板是 RS232 TTS，按 GBK 文本
 合成，无法按「语音序列号」取段，也没有其他语音格式的编解码能力。
@@ -106,15 +107,17 @@ return pl_uart_send(uart, frame, len, timeout_ms) == (int32_t)len;
 
 ## 5. 明确不改动
 
-- **0CH 状态上报**：F4H 没有定义「运行状态」语义，`ldi_device_fill_sta()` 不处理 F4H
-  （`running_status` 保持默认 `00H`）；本次不新增 F4H 运行状态缓存。F4H 在 0CH 里的
-  **可用状态**（`available_status` / `error_code`）由模块注册表派生，见
-  `LDI会话状态机与命令门禁.md` §11。
+- **0CH 状态上报**：F4H 没有定义「运行状态」语义；`ldi_device_fill_sta()` 对 F4H 显式返回
+  `running_status = 00H`（停止播报，2026-12-14 新增分支，避免默认 01H 误报「开始播报」）。
+  F4H 在 0CH 里的**可用状态**（`available_status` / `error_code`）由 `ldi_device_available()`
+  （`LDI_MODULE_LIST`）派生，恒 00H/00H。
 - **E5/EA/EB「假成功 00H」：已不成立（2026-11-19 复核）**。车检/雨棚灯/雾灯
   仍是 TODO 空操作，且**没有登记**进 `LDI_MODULE_LIST`（`Application/Inc/LDI/app_ldi.h`）
   ⇒ 1BH 在进 switch 之前就按「类型不在注册表」把 `CtlStatus` 预置为 `01H`，回的是
   **失败**，不是成功。**E4 栏杆机按项目决策不实现**（2026-11-19 删除其空操作分支与
   payload 结构体）：同样未注册，恒回 `01H`，无硬件动作。
+  （2026-12-14 复核：当前工作区 `app_ldi_cmd.c` 仍保留 E4 TODO 分支；若平台 0BH 配置了 E4，
+  1BH 回 `00H` 但无动作——待清理，以代码为准。）
 - **E9H 情报板：同样未登记**。它虽然有 switch 分支，但只在「已登记」时才调 `vms_ctrl()`；
   未登记一律不改屏并回 `01H`——否则会出现「屏变了但回失败、主机重试反复刷屏」。
 - **音量**：附件2 §25 只有「播放提示音（01H）」一个子命令，没有音量子命令；

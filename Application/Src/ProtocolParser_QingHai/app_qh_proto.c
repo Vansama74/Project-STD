@@ -77,6 +77,7 @@ void qh_proto_init(void)
         return;
 
     s_qh_mask = app_proto_register(qh_proto_probe_frame, rb);
+    app_proto_set_id(qh_proto_probe_frame, 0x10);
     if (s_qh_mask == 0)
         return;
 
@@ -85,6 +86,7 @@ void qh_proto_init(void)
     ring_buffer_t *rb_rs232 = app_proto_acquire_buf(RB_SLOT_RS232, RB_SIZE_RS232);
     if (rb_rs232 != nullptr) {
         s_qh_mask_rs232 = app_proto_register(qh_proto_probe_frame, rb_rs232);
+        app_proto_set_id(qh_proto_probe_frame, 0x10);
         if (s_qh_mask_rs232 != 0)
             app_proto_bind_channel(s_qh_mask_rs232, CH_ID_RS232);
     }
@@ -93,6 +95,7 @@ void qh_proto_init(void)
     ring_buffer_t *rb_rj45 = app_proto_acquire_buf(RB_SLOT_RJ45, RB_SIZE_RJ45);
     if (rb_rj45 != nullptr) {
         s_qh_mask_udp = app_proto_register(qh_proto_probe_frame, rb_rj45);
+        app_proto_set_id(qh_proto_probe_frame, 0x10);
         if (s_qh_mask_udp != 0)
             app_proto_bind_channel(s_qh_mask_udp, CH_ID_UDP);
     }

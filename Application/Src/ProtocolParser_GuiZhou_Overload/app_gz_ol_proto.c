@@ -58,6 +58,7 @@ void gz_ol_proto_init(void)
         return;
 
     s_gz_ol_mask = app_proto_register(gz_ol_probe_frame, rb);
+    app_proto_set_id(gz_ol_probe_frame, 0x17);
     if (s_gz_ol_mask == 0)
         return;
 
@@ -66,6 +67,7 @@ void gz_ol_proto_init(void)
     ring_buffer_t *rb_rs232 = app_proto_acquire_buf(RB_SLOT_RS232, RB_SIZE_RS232);
     if (rb_rs232 != nullptr) {
         s_gz_ol_mask_rs232 = app_proto_register(gz_ol_probe_frame, rb_rs232);
+        app_proto_set_id(gz_ol_probe_frame, 0x17);
         if (s_gz_ol_mask_rs232 != 0)
             app_proto_bind_channel(s_gz_ol_mask_rs232, CH_ID_RS232);
     }
@@ -74,12 +76,14 @@ void gz_ol_proto_init(void)
     ring_buffer_t *rb_rj45 = app_proto_acquire_buf(RB_SLOT_RJ45, RB_SIZE_RJ45);
     if (rb_rj45 != nullptr) {
         s_gz_ol_mask_udp = app_proto_register(gz_ol_probe_frame, rb_rj45);
+        app_proto_set_id(gz_ol_probe_frame, 0x17);
         if (s_gz_ol_mask_udp != 0)
             app_proto_bind_channel(s_gz_ol_mask_udp, CH_ID_UDP);
 
         /* GZ_OL 专用业务口：端口 = Sector1 `net_cfg.port`（`0x40` 改端口即改此口，契约 ②）；
          * 同槽 IAP/LDI/CQ 与本 probe 首字节双向快拒（判据见 `doc/14_贵州治超屏协议/README.md` §13）。 */
         s_gz_ol_mask_gzol = app_proto_register(gz_ol_probe_frame, rb_rj45);
+        app_proto_set_id(gz_ol_probe_frame, 0x17);
         if (s_gz_ol_mask_gzol != 0)
             app_proto_bind_channel(s_gz_ol_mask_gzol, CH_ID_UDP_GZOL);
     }

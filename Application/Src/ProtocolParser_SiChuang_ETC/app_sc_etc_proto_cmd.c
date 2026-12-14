@@ -167,7 +167,7 @@ static void _sc_etc_exec_brightness(uint8_t level) {
   if (!d)
     return;
   if (g_light_sensor_task_handle != nullptr)
-    osThreadSuspend(g_light_sensor_task_handle); /* 手动设定 → 关闭自动调光 */
+    app_light_sensor_suspend(); /* 手动设定 → 关闭自动调光 */
   dev_display_set_brightness(
       d, (uint8_t)(level + 1U)); /* 00→1（最暗）… 07→8（最亮） */
 }

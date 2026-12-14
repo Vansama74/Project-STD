@@ -145,6 +145,7 @@ proto_probe_sta_t rls_probe_frame(const channel_t *ch, const ring_buffer_t *buff
         return;
 
     s_rls_mask = app_proto_register(rls_probe_frame, rb);
+    app_proto_set_id(rls_probe_frame, 0x1E);
     if (s_rls_mask == 0)
         return;
 

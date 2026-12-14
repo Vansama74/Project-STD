@@ -43,6 +43,9 @@ uint8_t dev_light_sensor_read(light_sensor_dev_t *dev)
     temp_val /= MEAN_PARAMETER;
     if (temp_val > 4000) temp_val = 4000;
 
+    /* 缓存原始均值：工厂接口查询直接读缓存，避免与光敏任务并发采样 ADC */
+    dev->last_raw = (uint16_t)temp_val;
+
     /* ADC 值越大 = 光越暗 (LDR 分压: 光强↓ → 电阻↑ → 电压↑)
        映射: ADC 0(最亮) → level 8,  ADC 4000(最暗) → level 0 */
     uint8_t level = 8 - (uint8_t)(temp_val / 500);

@@ -150,6 +150,7 @@ static dev_display_22_1703_t g_22_1703 = {
         .pixel_map           = _22_1703_pixel_map,
         .hub75_buff          = _22_1703_hub75_buff,
         .module_code         = MODULE_CODE,
+        .driver_id           = 7,
         .light_level         = DEV_DISPLAY_BRIGHTNESS_MAX,
     },
 };

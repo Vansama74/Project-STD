@@ -284,11 +284,11 @@ static void _cq_exec_light1(channel_t *ch, const cq_parsed_cmd_t *cmd) {
   int level = cmd->p.light1.level;
   if (level == 0) {
     if (g_light_sensor_task_handle != nullptr)
-      osThreadResume(g_light_sensor_task_handle);
+      app_light_sensor_resume();
     return;
   }
   if (g_light_sensor_task_handle != nullptr)
-    osThreadSuspend(g_light_sensor_task_handle); /* 手动亮度 → 关自动调光 */
+    app_light_sensor_suspend(); /* 手动亮度 → 关自动调光 */
   uint8_t b = (uint8_t)(level / 2 + 1);
   if (b > DEV_DISPLAY_BRIGHTNESS_MAX)
     b = DEV_DISPLAY_BRIGHTNESS_MAX;

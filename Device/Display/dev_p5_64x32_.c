@@ -70,6 +70,7 @@ static dev_p5_64x32_t g_p5_64x32 = {
         .pixel_map            = s_pixel_map,
         .hub75_buff           = s_hub75_buff,
         .module_code          = MODULE_CODE,
+        .driver_id            = 8,
         .light_level          = DEV_DISPLAY_BRIGHTNESS_MAX,
     },
 };

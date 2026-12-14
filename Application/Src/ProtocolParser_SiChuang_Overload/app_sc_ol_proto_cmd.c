@@ -182,11 +182,11 @@ static void _sc_ol_exec_brightness(uint8_t val)
         return;
     if (val == 0U) {
         if (g_light_sensor_task_handle != nullptr)
-            osThreadResume(g_light_sensor_task_handle); /* 开启自动调光（恢复光敏任务） */
+            app_light_sensor_resume(); /* 开启自动调光（恢复光敏任务） */
         return;
     }
     if (g_light_sensor_task_handle != nullptr)
-        osThreadSuspend(g_light_sensor_task_handle);    /* 关闭自动调光 */
+        app_light_sensor_suspend();    /* 关闭自动调光 */
     uint8_t level = (uint8_t)((val + 1U) / 32U);
     /* 硬件档位必须落在 1~8：val=1~31 时 (val+1)/32=0，light_level=0 → OE 恒高
      * → 整屏全灭，故最低钳制为 1。 */
