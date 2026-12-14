@@ -92,11 +92,45 @@ static void cmd_ReportIp_01(channel_t *ch, iap_frame_t *IAP_Data)
     cmd_SendReData(ch, IAP_Data->seq, rtn_cmd01, U32_LEN(sizeof(ReData)), ReData);
 }
 
+/**
+ * @brief 4B02 载荷合法性：ip 为 A/B/C 类单播且主机位非全 0/全 1，mask 非 0 且连续，
+ *        port 在 1~65535；gw 不校验（允许 0 表示无网关）。
+ */
+static bool cmd02_net_cfg_ok(uint32_t ip, uint32_t mask, uint32_t port)
+{
+    uint32_t inv = ~mask;
+    uint8_t a    = (uint8_t)(ip >> 24);
+
+    if (mask == 0U || (inv & (inv + 1U)) != 0U)
+        return false; /* 掩码为 0 或不连续 */
+    if (a == 0U || a == 127U || a >= 224U)
+        return false; /* 0.x / 回环 / 组播 / 保留 */
+    if (inv > 1U && ((ip & inv) == 0U || (ip & inv) == inv))
+        return false; /* 网络号或广播地址（/31、/32 不判） */
+    if (port == 0U || port > 0xFFFFU)
+        return false;
+    return true;
+}
+
 /** @brief 0x02: Force modify IP and write to Flash */
 static void cmd_ForceModifyIP_02(channel_t *ch, iap_frame_t *IAP_Data)
 {
     uint32_t TmpData[4] = {0};
+
+    /* len 必须恰为 4 word（ip/mask/gw/port）：len 不足时 data_crc[] 前几个 word 是帧 CRC
+     * 与缓冲残留，曾被当作 IP 写进 Sector1（台架实测 len=0 → IP=帧 CRC、其余为 0，
+     * Recovery 随后以该配置启动失联）。长度或取值不合法一律不写 Flash，回 1（失败）。 */
+    if (IAP_Data->len != 4U) {
+        uint32_t result = 1;
+        cmd_SendReData(ch, IAP_Data->seq, rtn_cmd02, 1, &result);
+        return;
+    }
     memcpy(TmpData, IAP_Data->data_crc, sizeof(TmpData));
+    if (!cmd02_net_cfg_ok(TmpData[0], TmpData[1], TmpData[3])) {
+        uint32_t result = 1;
+        cmd_SendReData(ch, IAP_Data->seq, rtn_cmd02, 1, &result);
+        return;
+    }
 
     app_board_net_cfg_t net_info = {0};
     net_info.ip[0]       = (uint8_t)(TmpData[0] >> 24);
