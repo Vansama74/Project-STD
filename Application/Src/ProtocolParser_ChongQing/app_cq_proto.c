@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    app_cq_proto.c
  * @brief   重庆高速二代费显协议（CQ）模块 — 注册 / 探测 / 处理 / 定时
  *
@@ -67,8 +67,8 @@ static osMessageQueueId_t s_cq_queue;
  * 入 SRAM（doc/06-04 记账注明该例外）。 */
 /* 契约：payload 上限须 ≤ RJ45 RB 容量（越限被 RB 截断，静默收错帧），
  * 详见 doc/08_协议模块接入规则/01_通用规则与模块骨架.md §4。 */
-static StaticQueue_t s_cq_queue_cb __attribute__((section(".ccmram")));
-static uint8_t s_cq_queue_buf[CQ_QUEUE_DEPTH * CQ_MSG_SIZE] __attribute__((section(".ccmram")));
+static StaticQueue_t s_cq_queue_cb;
+static uint8_t s_cq_queue_buf[CQ_QUEUE_DEPTH * CQ_MSG_SIZE] __attribute__((aligned(4)));
 static const osMessageQueueAttr_t s_cq_queue_attr = {
     .name    = "cq_queue",
     .cb_mem  = &s_cq_queue_cb,
@@ -236,7 +236,7 @@ void cq_proto_handle_task(void *argument)
 {
     (void)argument;
     /* 帧接收缓冲置 CCMRAM（CPU 独占访问，无 DMA） */
-    static uint8_t msg_buf[CQ_MSG_SIZE] __attribute__((section(".ccmram")));
+    static uint8_t msg_buf[CQ_MSG_SIZE] __attribute__((aligned(4)));
     frame_msg_t *msg = (frame_msg_t *)msg_buf;
 
     for (;;) {
