@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file    app_iap_cmd.c
  * @brief   IAP 协议命令处理（8 条命令：测试、IP、固件、升级、恢复、重启）
  */
@@ -59,11 +59,9 @@ static void cmd_SendReData(channel_t *ch, uint32_t ReSeq, uint32_t ReCmd, uint32
 
     pIAP_ReTmp->data_crc[ReLen] = pl_crc32_calc(pl_crc_get_handle(), (uint8_t *)pIAP_ReTmp, sizeof(iap_frame_t) + U8_LEN(ReLen));
 
-    /* cmd01/cmd02 reply via broadcast */
-    if (ReCmd == rtn_cmd01 || ReCmd == rtn_cmd02) {
-        udp_channel_t *udp = container_of(ch, udp_channel_t, me);
-        memset(udp->src_ip, 0xFF, 4); /* 255.255.255.255 广播 */
-    }
+    /* 搜索/配置类命令按请求源单播回，不再强制 255.255.255.255 广播：
+     * 广播回包在绑定具体网卡 IP 的上位机上常被丢弃，表现为「搜索 IP 无响应」。
+     * channel_send 复用收包时锁存的 src_ip/src_port 单播回请求者。 */
 
     channel_send(ch, (uint8_t *)pIAP_ReTmp, sizeof(iap_frame_t) + U8_LEN(ReLen) + sizeof(uint32_t));
 }

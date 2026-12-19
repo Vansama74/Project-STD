@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file        dev_eth.c
  * @brief       以太网板级设备驱动（DP83848 PHY）
  *
@@ -17,10 +17,17 @@
 #include "pl_dwt.h"
 #include "initcall.h"
 
-/* 出厂默认网络配置: 192.168.114.200/24, 网关 192.168.114.1（与 Bootloader/Recovery 出厂默认一致） */
+/* 出厂默认网络配置（与 Bootloader/Recovery 出厂默认一致）
+ * PROTO_CHONGQING 用重庆网段，其余口径用 .114 网段。 */
+#ifdef PROTO_CHONGQING
+static const uint8_t g_default_ip[4]   = {192, 168, 1, 5};
+static const uint8_t g_default_mask[4] = {255, 255, 255, 0};
+static const uint8_t g_default_gw[4]   = {192, 168, 1, 1};
+#else
 static const uint8_t g_default_ip[4]   = {192, 168, 114, 200};
 static const uint8_t g_default_mask[4] = {255, 255, 255, 0};
 static const uint8_t g_default_gw[4]   = {192, 168, 114, 1};
+#endif
 
 /* DP83848 PHY 设备对象与 IO 上下文 */
 static dev_dp83848_obj_t g_dp83848;
