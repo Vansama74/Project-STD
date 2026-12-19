@@ -34,6 +34,17 @@
 
 void app_net_boot_apply(void)
 {
+#ifdef PROTO_CHONGQING
+    /* 现场恢复：重庆设备固定 IP，不读 Sector1。
+     * 出货版 Bootloader 仍是 68B 布局，会把 72B 的 Sector1 当损坏记录重建回 .114.200，
+     * 导致 cmd02 改 IP 重启后失效；这里写死，与 Bootloader/Sector1 解耦。
+     * 需要换 IP 只改下面三个常量。 */
+    static const uint8_t f_ip[4]   = {192, 168, 1, 5};
+    static const uint8_t f_mask[4] = {255, 255, 255, 0};
+    static const uint8_t f_gw[4]   = {192, 168, 1, 1};
+    pl_net_set_ip(f_ip, f_mask, f_gw);
+    app_tcp_server_set_port(9528U);
+#else
     app_board_net_cfg_t cfg;
     bool valid = (app_board_net_cfg_get(&cfg) == 0) &&
                  (cfg.ip[0] | cfg.ip[1] | cfg.ip[2] | cfg.ip[3]) != 0 &&
@@ -69,4 +80,5 @@ void app_net_boot_apply(void)
      * 与本处无涉） */
     pl_net_set_ip(cfg.ip, cfg.mask, cfg.gw);
     app_tcp_server_set_port((uint16_t)cfg.port);
+#endif
 }
